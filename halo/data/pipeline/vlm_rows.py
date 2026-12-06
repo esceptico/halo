@@ -23,8 +23,9 @@ from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
 from halo.data.vlm_render import (
     MESSAGE_FIELDS_KEY,
     ConversationImage,
+    encode_conversation_audios,
     encode_conversation_images,
-    extract_conversation_images,
+    extract_conversation_media,
     render_vlm_training_text,
     vlm_row_template_kwargs,
 )
@@ -87,6 +88,26 @@ def normalize_vlm_conversation(conversation: list[dict[str, Any]], images: Any =
     return messages
 
 
+def build_vlm_history_with_media(
+    raw_conversation: Any,
+    images: Any = None,
+    *,
+    system_prompt: str | None = None,
+    model_supports_system_role: bool = True,
+) -> tuple[list[dict[str, Any]], list[ConversationImage], list]:
+    conversation = resolve_json_value(raw_conversation)
+    if conversation is None or isinstance(conversation, str):
+        raise ValueError(
+            f"The conversation column holds a string that is not a valid JSON conversation: {conversation}"
+        )
+
+    return extract_conversation_media(
+        normalize_vlm_conversation(conversation, images),
+        system_prompt=system_prompt,
+        model_supports_system_role=model_supports_system_role,
+    )
+
+
 def build_vlm_history(
     raw_conversation: Any,
     images: Any = None,
@@ -94,19 +115,13 @@ def build_vlm_history(
     system_prompt: str | None = None,
     model_supports_system_role: bool = True,
 ) -> tuple[list[dict[str, Any]], list[ConversationImage]]:
-    """Shared by the runtime row map and the offline tokenizer. An empty conversation passes through; ``None`` or a
-    non-JSON string raises as a malformed column."""
-    conversation = resolve_json_value(raw_conversation)
-    if conversation is None or isinstance(conversation, str):
-        raise ValueError(
-            f"The conversation column holds a string that is not a valid JSON conversation: {conversation}"
-        )
-
-    return extract_conversation_images(
-        normalize_vlm_conversation(conversation, images),
+    history, row_images, _ = build_vlm_history_with_media(
+        raw_conversation,
+        images,
         system_prompt=system_prompt,
         model_supports_system_role=model_supports_system_role,
     )
+    return history, row_images
 
 
 def build_vlm_row_processor(
@@ -117,11 +132,8 @@ def build_vlm_row_processor(
     reasoning_effort_field: str | None = None,
     images_field: str | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Images extracted and stored by :func:`encode_conversation_images`, the conversation reshaped into history. No
-    tokenizer: the render runs later in ``VLMDataCollator``, so output and cache key are tokenizer-independent."""
-
     def process_row(row: dict[str, Any]) -> dict[str, Any]:
-        history, images = build_vlm_history(
+        history, images, audios = build_vlm_history_with_media(
             row[conversation_field],
             row.get(images_field) if images_field else None,
             system_prompt=system_prompt,
@@ -137,6 +149,7 @@ def build_vlm_row_processor(
         return {
             "history": history,
             "images": encode_conversation_images(images),
+            "audios": encode_conversation_audios(audios),
             "tools_json": tools_json,
             "reasoning_effort": resolve_row_reasoning_effort(row, reasoning_effort_field),
         }
@@ -145,16 +158,13 @@ def build_vlm_row_processor(
 
 
 def vlm_map_features() -> datasets.Features:
-    """Pinned because inference per shard or writer batch disagrees on a mixed dataset (string ``content`` infers
-    ``string``, image parts ``Json``, no images ``List(null)``, no tools or level ``null``), failing a
-    multiprocess map's shard alignment or a later batch's cast. A message's other keys ride as JSON text
-    (:data:`~halo.data.vlm_render.MESSAGE_FIELDS_KEY`), as the struct drops any key it does not name."""
     return datasets.Features(
         {
             "history": [
                 {"role": datasets.Value("string"), "content": Json(), MESSAGE_FIELDS_KEY: datasets.Value("string")}
             ],
             "images": datasets.Sequence(datasets.Image()),
+            "audios": datasets.Sequence(datasets.Value("binary")),
             "tools_json": datasets.Value("string"),
             "reasoning_effort": datasets.Value("string"),
         }

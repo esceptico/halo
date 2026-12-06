@@ -11,9 +11,12 @@ from datasets import Json, LargeList, List, Value
 IMAGE_PART_TYPE = "image"
 IMAGE_PART_PAYLOAD_KEY = "image"
 IMAGE_PART_SOURCE_KEYS = ("path", "base64", "url")
+AUDIO_PART_TYPE = "audio"
+AUDIO_PART_PAYLOAD_KEY = "audio"
+AUDIO_PART_SOURCE_KEYS = ("path", "base64", "url")
 # No collator hands these to a processor, while chat templates render their placeholders.
 UNSUPPORTED_MEDIA_PART_TYPES = frozenset(
-    {"video", "audio", "image_url", "input_image", "video_url", "audio_url", "input_audio"}
+    {"video", "image_url", "input_image", "video_url", "audio_url", "input_audio"}
 )
 # What a template can write as text. ``thinking`` is a real part of the assistant turn on Mistral Small 4 and Command A+,
 # whose templates render it as their reasoning block; ``None`` is a part with no type.
@@ -109,6 +112,14 @@ def conversation_carries_images(conversation: Any) -> bool:
     return any(part.get("type") == IMAGE_PART_TYPE for part in _content_parts(conversation))
 
 
+def conversation_carries_audio(conversation: Any) -> bool:
+    return any(part.get("type") == AUDIO_PART_TYPE for part in _content_parts(conversation))
+
+
+def conversation_carries_media(conversation: Any) -> bool:
+    return any(part.get("type") in (IMAGE_PART_TYPE, AUDIO_PART_TYPE) for part in _content_parts(conversation))
+
+
 def is_image_placeholder(part: dict) -> bool:
     """An image part with no source: a falsy ``image`` payload counts, as the images column fills those; Arrow pads the
     keys a part lacks with ``None``."""
@@ -141,6 +152,12 @@ def reject_image_content(conversation: Any, source: str) -> None:
             f"renders images as placeholder tokens with no pixels behind them. Train it on the VLM "
             f"path: a multimodal checkpoint plus image data (an 'images'/'image' column, or "
             f"images_field naming one) routes there, and offline VLM preprocessing takes --is_vlm."
+        )
+    if conversation_carries_audio(conversation):
+        raise ValueError(
+            f"{source} carries an audio content part, but this row is on the TEXT pipeline, which "
+            f"renders audio as placeholder tokens with no waveform behind them. Train it on the VLM "
+            f"path with a multimodal checkpoint."
         )
     # Each kind once; one with no type is the template's to refuse.
     other = sorted(

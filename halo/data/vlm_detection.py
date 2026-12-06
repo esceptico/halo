@@ -11,10 +11,12 @@ from datasets import Image as ImageFeature
 from datasets.utils.json import get_json_field_paths_from_feature
 
 from halo.data.conversation import (
+    AUDIO_PART_PAYLOAD_KEY,
+    AUDIO_PART_TYPE,
     IMAGE_PART_PAYLOAD_KEY,
     IMAGE_PART_SOURCE_KEYS,
     IMAGE_PART_TYPE,
-    conversation_carries_images,
+    conversation_carries_media,
     reject_unsupported_media_parts,
 )
 from halo.models.introspection.modality import is_vlm_model
@@ -92,11 +94,15 @@ def _content_part_fields(column_feature) -> dict | None:
 
 
 def _conversation_schema_declares_images(column_feature) -> bool:
-    """A parts-form conversation column can hold image parts. Row-independent: Arrow unions the parts struct."""
+    """A parts-form conversation column can hold image or audio parts. Row-independent: Arrow unions the parts struct."""
     parts = _content_part_fields(column_feature)
     if parts is None:
         return False
-    if IMAGE_PART_PAYLOAD_KEY in parts or not parts.keys().isdisjoint(IMAGE_PART_SOURCE_KEYS):
+    if (
+        IMAGE_PART_PAYLOAD_KEY in parts
+        or AUDIO_PART_PAYLOAD_KEY in parts
+        or not parts.keys().isdisjoint(IMAGE_PART_SOURCE_KEYS)
+    ):
         return True
     return any(_feature_carries_image(field) for field in parts.values())
 
@@ -134,17 +140,21 @@ def _json_string_pattern(text: str) -> str:
     return '"' + "".join(_json_char_pattern(char) for char in text) + f'(?:{_LONE_HIGH_SURROGATE})?"'
 
 
+def _media_type_pattern() -> str:
+    return f"(?:{_json_string_pattern(IMAGE_PART_TYPE)}|{_json_string_pattern(AUDIO_PART_TYPE)})"
+
+
 def _image_member_pattern() -> str:
-    return _json_string_pattern("type") + _JSON_SPACE + ":" + _JSON_SPACE + _json_string_pattern(IMAGE_PART_TYPE)
+    return _json_string_pattern("type") + _JSON_SPACE + ":" + _JSON_SPACE + _media_type_pattern()
 
 
 def _nested_json_pattern(column_feature) -> str:
-    """A ``Json`` leaf inside the conversation: a message, content or part holding the image member, or, where the
+    """A ``Json`` leaf inside the conversation: a message, content or part holding the media member, or, where the
     column has that leaf, a part's ``type`` alone. The second branch is asked for only there, as it slows the scan."""
     member = _image_member_pattern()
     if _PART_TYPE_JSON_PATH not in _json_leaf_paths(column_feature):
         return member
-    return f"{member}|^{_JSON_SPACE}{_json_string_pattern(IMAGE_PART_TYPE)}{_JSON_SPACE}$"
+    return f"{member}|^{_JSON_SPACE}{_media_type_pattern()}{_JSON_SPACE}$"
 
 
 def _without_string_views(arrow_type: pa.DataType) -> pa.DataType:
@@ -184,7 +194,9 @@ def _leaf_matches(array: pa.Array, json_pattern: str) -> np.ndarray:
         return _regex_matches(array, json_pattern)
     array = _plain_storage(array)
     if _is_text_type(array.type):
-        return pc.equal(array, IMAGE_PART_TYPE).fill_null(False).to_numpy(zero_copy_only=False)
+        is_image = pc.equal(array, IMAGE_PART_TYPE).fill_null(False)
+        is_audio = pc.equal(array, AUDIO_PART_TYPE).fill_null(False)
+        return pc.or_(is_image, is_audio).to_numpy(zero_copy_only=False)
     matches = np.zeros(len(array), dtype=bool)
     if pa.types.is_list(array.type) or pa.types.is_large_list(array.type) or pa.types.is_fixed_size_list(array.type):
         # The spanned values as stored, nulls masked after: list_flatten past null entries can ask for an empty child
@@ -247,7 +259,7 @@ def _rows_carry_images(split: Dataset, column: str) -> bool:
         candidates = rows[_candidate_rows(view, feature)]
         for row in candidates:
             cell = split.features.decode_example({column: chunk[int(row)].as_py()})[column]
-            if conversation_carries_images(cell):
+            if conversation_carries_media(cell):
                 return True
     return False
 

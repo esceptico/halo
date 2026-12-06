@@ -113,7 +113,8 @@ class VLMDataCollator:
             )
         texts = [self._render(history_of(example), example) for example in examples]
         row_images = [example.get("images") or () for example in examples]
-        batch = run_vlm_processor(self.processor, texts, row_images, padding=True)
+        row_audios = [example.get("audios") or () for example in examples]
+        batch = run_vlm_processor(self.processor, texts, row_images, row_audios=row_audios, padding=True)
         reject_over_length_vlm_batch(batch, self.max_length, subject)
         return batch
 

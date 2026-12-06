@@ -270,7 +270,7 @@ def _why_a_batch_holding_no_image_cannot_pair(model) -> str | None:
 def _refuse_a_batch_holding_no_image(model, args, kwargs) -> None:
     """On a training forward, where the step would otherwise hang to the collective timeout. Positional arguments are a
     redirected method's, which reads the inputs below this forward."""
-    if args or not model.training or kwargs.get("pixel_values") is not None:
+    if args or not model.training or kwargs.get("pixel_values") is not None or kwargs.get("input_features") is not None:
         return
     reason = _why_a_batch_holding_no_image_cannot_pair(model)
     if reason is None or not any(group.mesh_info.mesh.size() > 1 for group in fsdp2_param_groups(model)):

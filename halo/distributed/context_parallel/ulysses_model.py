@@ -197,7 +197,7 @@ class UlyssesModel(nn.Module):
         )
 
     def _split_inputs(self, input_ids, attention_mask, position_ids, kwargs):
-        if any(kwargs.get(key) is not None for key in ("pixel_values", "pixel_attention_mask")):
+        if any(kwargs.get(key) is not None for key in ("pixel_values", "pixel_attention_mask", "input_features")):
             # Multimodal CP unsupported: pixel features don't slice by token chunk, mrope is 3D.
             raise ValueError(
                 "Context Parallelism supports text-only inputs: got multimodal features "
