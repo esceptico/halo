@@ -11,8 +11,11 @@ a single continuous `<|audio>` stream and interleaves:
 from __future__ import annotations
 
 import array
+import math
 import re
+import sys
 import wave
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -60,6 +63,55 @@ def load_tick_wavs_float32(tick_paths: list[str | Path]) -> list[float]:
             arr = arr[:samples_per_tick]
         out.extend(v / 32768.0 for v in arr)
     return out
+
+
+SAMPLES_PER_TICK = SAMPLE_RATE * TICK_MS // 1000
+
+
+def iter_stream_audio(record: dict[str, Any]) -> Iterator[list[float]]:
+    """Yield 200 ms PCM chunks; only the final continuous chunk is zero-padded."""
+    if record.get("tick_paths"):
+        for path in record["tick_paths"]:
+            yield load_tick_wavs_float32([path])
+        return
+    path = record["wav_path"]
+    with wave.open(str(path), "rb") as wf:
+        if (wf.getnchannels(), wf.getsampwidth(), wf.getframerate()) != (1, 2, SAMPLE_RATE):
+            raise ValueError(f"Expected mono 16-bit {SAMPLE_RATE} Hz PCM at {path}")
+        if wf.getnframes() != record["n_frames"]:
+            raise ValueError(f"WAV frame count disagrees with metadata at {path}")
+        for start in range(0, wf.getnframes(), SAMPLES_PER_TICK):
+            remaining = min(SAMPLES_PER_TICK, wf.getnframes() - start)
+            samples = array.array("h")
+            samples.frombytes(wf.readframes(remaining))
+            if len(samples) != remaining:
+                raise ValueError(f"Truncated WAV at {path}")
+            if sys.byteorder != "little":
+                samples.byteswap()
+            yield [v / 32768.0 for v in samples] + [0.0] * (SAMPLES_PER_TICK - remaining)
+
+
+def stream_tick_count(record: dict[str, Any]) -> int:
+    if record.get("tick_paths"):
+        return len(record["tick_paths"])
+    return math.ceil(record.get("n_frames", 0) / SAMPLES_PER_TICK)
+
+
+def stream_event_tick(record: dict[str, Any], t: float, tick_ms: int = TICK_MS) -> int:
+    """v2 events become available at the first tick end at or after t."""
+    if record.get("tick_paths"):
+        idx = time_to_tick(t, tick_ms=tick_ms)
+    else:
+        idx = math.ceil(t * 1000 / tick_ms - 1e-9) - 1
+    return min(max(0, idx), stream_tick_count(record) - 1)
+
+
+def stream_bg_by_tick(record: dict[str, Any], tick_ms: int = TICK_MS) -> dict[int, list[str]]:
+    grouped: dict[int, list[str]] = {}
+    for bg in record.get("bg_injections", []):
+        k = stream_event_tick(record, float(bg["t"]), tick_ms)
+        grouped.setdefault(k, []).append(str(bg["text"]).strip())
+    return grouped
 
 
 def build_stream_prefix_ids(processor: Any, system_prompt: str) -> list[int]:
@@ -130,20 +182,18 @@ def build_stream_sequence(
       - `is_action_mask`: list[bool] (True on supervised `<say>`/`<delegate>` tokens)
       - `n_ticks`, `n_audio_tokens`, `n_wait_tokens`, `n_action_tokens`
     """
-    tick_paths = record.get("tick_paths") or []
-    n_ticks = len(tick_paths)
+    n_ticks = stream_tick_count(record)
     if n_ticks <= 0:
-        raise ValueError(f"Clip {record.get('clip_id')} has no tick_paths")
+        raise ValueError(f"Clip {record.get('clip_id')} has no audio ticks")
 
     action_by_tick: dict[int, str] = {}
     for ev in record.get("events", []):
-        k = min(max(0, time_to_tick(float(ev["t"]), tick_ms=tick_ms)), n_ticks - 1)
+        k = stream_event_tick(record, float(ev["t"]), tick_ms)
+        if k in action_by_tick and not record.get("tick_paths"):
+            raise ValueError(f"Clip {record['clip_id']} has multiple actions on tick {k}")
         action_by_tick[k] = str(ev["action"]).strip()
 
-    bg_by_tick: dict[int, list[str]] = {}
-    for bg in record.get("bg_injections", []):
-        k = min(max(0, time_to_tick(float(bg["t"]), tick_ms=tick_ms)), n_ticks - 1)
-        bg_by_tick.setdefault(k, []).append(str(bg["text"]).strip())
+    bg_by_tick = stream_bg_by_tick(record, tick_ms)
 
     input_ids: list[int] = list(prefix_ids)
     labels: list[int] = [-100] * len(prefix_ids)

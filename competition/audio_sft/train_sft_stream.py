@@ -25,7 +25,7 @@ from competition.audio_sft.stream_compiler import (
     AUDIO_TOKEN_ID,
     build_stream_prefix_ids,
     build_stream_sequence,
-    load_tick_wavs_float32,
+    iter_stream_audio,
     resolve_stream_special_ids,
 )
 
@@ -101,7 +101,7 @@ def prepare_dataset(
             action_weight=action_weight,
         )
 
-        pcm = np.asarray(load_tick_wavs_float32(rec["tick_paths"]), dtype=np.float32)
+        pcm = np.asarray(list(iter_stream_audio(rec)), dtype=np.float32).reshape(-1)
         fe_out = fe([pcm], sampling_rate=16_000, return_tensors="pt")
         input_features = fe_out["input_features"]
         input_features_mask = fe_out["input_features_mask"]
@@ -251,11 +251,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             )
 
             is_last_micro = idx_in_ep == len(order)
-            denom_accum = (
-                (len(order) % args.grad_accum) or args.grad_accum
-                if is_last_micro and (idx_in_ep % args.grad_accum != 0)
-                else args.grad_accum
-            )
+            group_start = ((idx_in_ep - 1) // args.grad_accum) * args.grad_accum
+            denom_accum = min(args.grad_accum, len(order) - group_start)
             (loss / denom_accum).backward()
 
             lv = float(loss.item())
@@ -295,6 +292,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "lr": round(cur_lr, 7),
                     "elapsed_s": round(time.time() - t0, 1),
                 }
+                rec_log.update({
+                    "train/loss": step_loss,
+                    "train/wait_loss": step_wait if math.isfinite(step_wait) else None,
+                    "train/act_loss": step_act if math.isfinite(step_act) else None,
+                    "train/grad_norm": grad_norm,
+                    "train/lr": cur_lr,
+                })
                 history.append(rec_log)
                 if global_step == 1 or global_step % 5 == 0 or global_step == total_steps:
                     print(

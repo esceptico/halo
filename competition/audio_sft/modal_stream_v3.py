@@ -77,6 +77,8 @@ def _verify_kv_cache_equivalence(
     wait_id: int,
 ) -> float:
     """Verify incremental `past_key_values` forward matches full-sequence forward on 2 ticks."""
+    from itertools import islice
+
     import numpy as np
     import torch
 
@@ -84,16 +86,18 @@ def _verify_kv_cache_equivalence(
         AUDIO_TOKEN_ID,
         AUDIO_TOKENS_PER_TICK,
         build_stream_prefix_ids,
-        load_tick_wavs_float32,
+        iter_stream_audio,
     )
 
     device = next(model.parameters()).device
     fe = processor.feature_extractor
     prefix_ids = build_stream_prefix_ids(processor, str(rec["system_prompt"]))
-    tick_paths = rec["tick_paths"][:2]
-    assert len(tick_paths) == 2
+    with_audio = iter_stream_audio(rec)
+    frames = list(islice(with_audio, 2))
+    with_audio.close()
+    assert len(frames) == 2
 
-    pcm_full = np.asarray(load_tick_wavs_float32(tick_paths), dtype=np.float32)
+    pcm_full = np.asarray(frames, dtype=np.float32).reshape(-1)
     fe_full = fe([pcm_full], sampling_rate=16_000, return_tensors="pt")
     full_ids = (
         prefix_ids
@@ -120,7 +124,7 @@ def _verify_kv_cache_equivalence(
         logits_full = out_full.logits[0, -1].float()
 
         # Incremental tick 0 -> tick 1
-        pcm0 = np.asarray(load_tick_wavs_float32([tick_paths[0]]), dtype=np.float32)
+        pcm0 = np.asarray(frames[0], dtype=np.float32)
         fe0 = fe([pcm0], sampling_rate=16_000, return_tensors="pt")
         ids0 = prefix_ids + [AUDIO_TOKEN_ID] * AUDIO_TOKENS_PER_TICK
         mm0 = [0] * len(prefix_ids) + [3] * AUDIO_TOKENS_PER_TICK
@@ -133,7 +137,7 @@ def _verify_kv_cache_equivalence(
         )
         past_kv = out0.past_key_values
 
-        pcm1 = np.asarray(load_tick_wavs_float32([tick_paths[1]]), dtype=np.float32)
+        pcm1 = np.asarray(frames[1], dtype=np.float32)
         fe1 = fe([pcm1], sampling_rate=16_000, return_tensors="pt")
         ids1 = [wait_id] + [AUDIO_TOKEN_ID] * AUDIO_TOKENS_PER_TICK
         out1 = model(
@@ -172,25 +176,42 @@ def _rollout_clip_kv_stream(
     from competition.audio_sft.stream_compiler import (
         AUDIO_TOKEN_ID,
         AUDIO_TOKENS_PER_TICK,
-        load_tick_wavs_float32,
+        iter_stream_audio,
         normalize_stream_action_for_eval,
+        stream_bg_by_tick,
+        stream_tick_count,
     )
-    from competition.audio_sft.tick_compiler import time_to_tick
 
     device = next(model.parameters()).device
     fe = processor.feature_extractor
     tok = processor.tokenizer
 
-    tick_paths: list[str] = rec["tick_paths"]
-    n_ticks = len(tick_paths)
+    n_ticks = stream_tick_count(rec)
+    legacy = bool(rec.get("tick_paths"))
+    bg_by_tick = stream_bg_by_tick(rec)
+    if not legacy:
+        from competition.audio_sft.eval_metrics_v2 import delegation_matches
+        from competition.audio_sft.stream_compiler import stream_event_tick
 
-    bg_by_tick: dict[int, list[str]] = {}
-    for bg in rec.get("bg_injections", []):
-        k = min(max(0, time_to_tick(float(bg["t"]), tick_ms=200)), n_ticks - 1)
-        bg_by_tick.setdefault(k, []).append(str(bg["text"]).strip())
+        # Associate each live tool result with the preceding reference request (not a cancel).
+        # Explicit stale/late results are environmental events independent of the model output.
+        dispatched = [
+            (e["t"], payload) for e in rec.get("events", [])
+            for kind, payload in [parse_action(e["action"])]
+            if kind == "delegate" and not payload.lower().startswith("cancel ")
+        ]
+        requests_by_bg_tick: dict[int, list[tuple[str, str | None]]] = {}
+        for bg in rec.get("bg_injections", []):
+            idx = stream_event_tick(rec, bg["t"])
+            text = bg["text"].strip()
+            stale = rec.get("sub_slice") == "stale_bg" or text.startswith("[bg] Late result for canceled request:")
+            prior = [payload for t, payload in dispatched if t <= bg["t"]]
+            request = None if stale else prior[-1]
+            requests_by_bg_tick.setdefault(idx, []).append((text, request))
+        live_requests: list[str] = []
 
     pending_bg_text = None
-    if rec.get("slice") == "delegate_bg" and rec.get("needs_delegate") and rec.get("bg_injections"):
+    if legacy and rec.get("slice") == "delegate_bg" and rec.get("needs_delegate") and rec.get("bg_injections"):
         pending_bg_text = rec["bg_injections"][0]["text"]
     dynamic_bg_tick: int | None = None
 
@@ -200,9 +221,11 @@ def _rollout_clip_kv_stream(
     pending_tokens: list[int] = list(prefix_ids)
 
     with torch.inference_mode():
-        for idx, wav_path in enumerate(tick_paths):
-            pcm = np.asarray(load_tick_wavs_float32([wav_path]), dtype=np.float32)
+        for idx, frame in enumerate(iter_stream_audio(rec)):
+            pcm = np.asarray(frame, dtype=np.float32)
             fe_out = fe([pcm], sampling_rate=16_000, return_tensors="pt")
+            if not legacy and int(fe_out["input_features_mask"].sum()) != AUDIO_TOKENS_PER_TICK:
+                raise ValueError(f"Clip {rec['clip_id']} tick {idx}: audio feature/token mismatch")
             input_features = fe_out["input_features"].to(device, dtype=torch.bfloat16)
             input_features_mask = fe_out["input_features_mask"].to(device)
 
@@ -210,10 +233,16 @@ def _rollout_clip_kv_stream(
             pending_tokens = []
 
             # Optional [bg] injection on tick `idx`
-            bg_lines = list(bg_by_tick.get(idx, [])) if has_delegated else []
-            if dynamic_bg_tick is not None and idx == dynamic_bg_tick and pending_bg_text:
-                if pending_bg_text not in bg_lines:
-                    bg_lines.append(pending_bg_text)
+            if legacy:
+                bg_lines = list(bg_by_tick.get(idx, [])) if has_delegated else []
+                if dynamic_bg_tick is not None and idx == dynamic_bg_tick and pending_bg_text:
+                    if pending_bg_text not in bg_lines:
+                        bg_lines.append(pending_bg_text)
+            else:
+                bg_lines = [
+                    text for text, request in requests_by_bg_tick.get(idx, [])
+                    if request is None or any(delegation_matches(p, request) for p in live_requests)
+                ]
             if bg_lines:
                 bg_text = "\n" + "\n".join(bg_lines) + "\n"
                 step_ids.extend(tok.encode(bg_text, add_special_tokens=False))
@@ -234,7 +263,10 @@ def _rollout_clip_kv_stream(
             next_tok = int(out.logits[0, -1].argmax().item())
 
             if next_tok == wait_id:
-                preds.append({"tick": idx, "text": "<wait>"})
+                pred = {"tick": idx, "text": "<wait>"}
+                if not legacy:
+                    pred.update(raw_text=".", bg=bg_lines)
+                preds.append(pred)
                 pending_tokens = [wait_id]
                 continue
 
@@ -266,10 +298,19 @@ def _rollout_clip_kv_stream(
 
             raw_text = tok.decode(gen_ids, skip_special_tokens=True)
             norm_text = normalize_stream_action_for_eval(raw_text)
-            preds.append({"tick": idx, "text": norm_text})
+            pred = {"tick": idx, "text": norm_text}
+            if not legacy:
+                pred.update(raw_text=raw_text, bg=bg_lines)
+            preds.append(pred)
 
-            kind, _ = parse_action(norm_text)
+            kind, payload = parse_action(norm_text)
             if kind == "delegate":
+                if not legacy:
+                    cancel, sep, question = payload.partition(" ")
+                    if cancel.lower() == "cancel" and sep:
+                        live_requests = [p for p in live_requests if not delegation_matches(p, question)]
+                    else:
+                        live_requests.append(payload)
                 has_delegated = True
                 if dynamic_bg_tick is None and pending_bg_text is not None:
                     dynamic_bg_tick = min(idx + 2, n_ticks - 1)

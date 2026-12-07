@@ -166,6 +166,18 @@ def load_training_curve(path: Path | None) -> list[dict[str, Any]]:
 
 def extract_eval_metrics(raw_eval: dict[str, Any]) -> dict[str, float]:
     """Map raw eval summary fields to canonical Trackio `eval/*` metrics."""
+    if "eval_v1" in raw_eval or "eval_v2" in raw_eval:
+        out = extract_eval_metrics(raw_eval.get("eval_v1", {}))
+        v2 = raw_eval.get("eval_v2", {})
+        groups = {"": v2.get("summary", {})}
+        for name in ("by_slice", "by_subtype"):
+            groups.update({f"{name}/{key}/": values for key, values in v2.get(name, {}).items()})
+        for prefix, group in groups.items():
+            for key, val in group.items():
+                if not isinstance(val, bool) and isinstance(val, (int, float)) and val == val:
+                    out[f"eval_v2/{prefix}{key}"] = float(val)
+        return out
+
     summary = raw_eval.get("summary") if isinstance(raw_eval.get("summary"), dict) else raw_eval
     out: dict[str, float] = {}
     for src_key, dst_key in EVAL_METRIC_MAP.items():
