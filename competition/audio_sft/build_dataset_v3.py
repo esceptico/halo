@@ -20,7 +20,7 @@ from competition.audio_sft.stream_compiler import (
 VERSION = "halo_audio_v3"
 PARENT = "halo_audio_v2"
 REPLAY_SOURCE = "halo_audio_v3/original-qa"
-LICENSES = [*v2.LICENSES, {"source": REPLAY_SOURCE, "license": "CC0", "kind": "text"}]
+LICENSES = [*v2.LICENSES, {"source": REPLAY_SOURCE, "license": "CC0-1.0", "kind": "text"}]
 SYSTEM = {
     "train": (
         "Listen continuously. Emit <wait> if speech is incomplete, off to the side, or aimed at someone or a room device. "

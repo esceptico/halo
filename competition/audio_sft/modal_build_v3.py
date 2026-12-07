@@ -108,6 +108,9 @@ def build_v3(*, smoke: bool, git_sha: str, code_hashes: dict) -> dict:
             if v2.verify_wav(path) != row["n_frames"] or v2.digest(path.read_bytes()) != row["wav_sha256"]:
                 raise ValueError(f"Smoke synthesis integrity failed: {path}")
         return {"smoke_clips": len(rows), "stage": stage_id, **run}
+    # Checkpoint render metadata before final validation; failures need not discard evidence.
+    v2.save_rows(stage / "rendered_inventory.jsonl", rows)
+    base.volume.commit()
     with tempfile.TemporaryDirectory() as temp:
         registry = Path(temp) / "datasets.jsonl"
         shutil.copyfile(registry_path, registry)
