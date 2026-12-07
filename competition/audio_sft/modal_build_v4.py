@@ -14,6 +14,7 @@ import tempfile
 import time
 import uuid
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +106,7 @@ def harvest_open_yap_v4(
     stem_quota: int,
     excluded_source_ids: list[str],
     excluded_texts: list[str],
+    excluded_intervals: dict[str, list[tuple[float, float]]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     import numpy as np  # noqa: PLC0415
     import soundfile as sf  # noqa: PLC0415
@@ -122,6 +124,7 @@ def harvest_open_yap_v4(
     hard_negs: list[dict[str, Any]] = []
     stems: list[dict[str, Any]] = []
     total_needed = hard_neg_quota + stem_quota
+    max_per_conv = max(4, (total_needed // 12) + 8)
 
     for shard in shards:
         if len(hard_negs) >= hard_neg_quota and len(stems) >= stem_quota:
@@ -166,18 +169,26 @@ def harvest_open_yap_v4(
                     if not ok_tracks:
                         continue
 
-                    # Pick up to 4 well-spaced windows per conversation (offset away from v2's grid)
                     speakers = sorted(f"{source}:{meta['speakers'][ch]['speaker_id']}" for ch in ("a", "b"))
+                    blocked = list(excluded_intervals.get(conv_id, ()))
                     taken_here = 0
                     j = 0
-                    for step in range(1, 20):
-                        if taken_here >= 5 or (len(hard_negs) >= hard_neg_quota and len(stems) >= stem_quota):
-                            break
+                    cursor = 1.5
+                    step_idx = 0
+                    while (
+                        cursor < duration - 4.0
+                        and taken_here < max_per_conv
+                        and (len(hard_negs) < hard_neg_quota or len(stems) < stem_quota)
+                    ):
                         need_neg = len(hard_negs) < hard_neg_quota
-                        win_len = (4.2 + (step % 3)) if need_neg else (1.8 + 0.4 * (step % 4))
-                        start = 2.7 + step * (duration - 10.0) / 22.0
-                        end = min(duration - 1.0, start + win_len)
+                        win_len = (4.0 + (step_idx % 3)) if need_neg else (1.8 + 0.4 * (step_idx % 4))
+                        start = cursor
+                        end = min(duration - 0.8, start + win_len)
+                        step_idx += 1
                         if end - start < 1.5:
+                            break
+                        if any(not (end + 0.5 <= b0 or start >= b1 + 0.5) for b0, b1 in blocked):
+                            cursor += 2.0
                             continue
                         while j < len(words_all) and words_all[j][0] < start:
                             j += 1
@@ -186,11 +197,13 @@ def harvest_open_yap_v4(
                             k += 1
                         selected = [w for w in words_all[j:k] if w[1] <= end]
                         if len(selected) < 4:
+                            cursor += 2.0
                             continue
                         text = " ".join(w[2] for w in selected).strip()
                         norm_text = v2.normalize(text)
                         src_audio_id = f"{source}:{conv_id}:v4_{start:.2f}_{end:.2f}"
                         if not norm_text or norm_text in seen_texts or src_audio_id in seen_ids:
+                            cursor += 2.0
                             continue
                         parts = []
                         for p in files:
@@ -200,13 +213,17 @@ def harvest_open_yap_v4(
                                 parts.append(base.resample(s, handle.samplerate))
                         min_len = min(len(x) for x in parts)
                         if min_len < int(1.5 * RATE):
+                            cursor = end + 1.0
                             continue
                         samples = np.mean([x[:min_len] for x in parts], axis=0)
                         if float(np.max(np.abs(samples))) < 0.012:
+                            cursor = end + 1.0
                             continue
                         seen_ids.add(src_audio_id)
                         seen_texts.add(norm_text)
+                        blocked.append((start, end))
                         taken_here += 1
+                        cursor = end + 1.2
 
                         if need_neg:
                             channels = {w[3] for w in selected}
@@ -301,7 +318,7 @@ def harvest_parquet_v4(
     seen_ids = set(excluded_source_ids)
     seen_texts = set(excluded_texts)
     per_speaker_count: dict[str, int] = defaultdict(int)
-    max_per_speaker = 60
+    max_per_speaker = 120
 
     hard_negs: list[dict[str, Any]] = []
     stems: list[dict[str, Any]] = []
@@ -581,22 +598,28 @@ def build_v4(*, smoke: bool, git_sha: str, code_hashes: dict[str, str]) -> dict[
         ami_q = (dataset.NEW_REAL_HARD_NEG[v2.AMI], dataset.REAL_STEM_POOL_COUNTS[v2.AMI])
         lib_q = (dataset.NEW_REAL_HARD_NEG[v2.LIBRI], dataset.REAL_STEM_POOL_COUNTS[v2.LIBRI])
 
+    yap_intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for r in v3_train_audio:
+        if r.get("source") == v2.OPEN_YAP and r.get("source_audio_id"):
+            cid = r["source_audio_id"].split(":", 1)[1].split(":", 1)[0]
+            yap_intervals[cid].append((float(r.get("source_start_s", 0.0)), float(r.get("source_end_s", 0.0))))
+
     real_jobs = [
-        harvest_open_yap_v4.spawn(stage_id, yap_q[0], yap_q[1], used_source_ids, used_texts),
+        harvest_open_yap_v4.spawn(stage_id, yap_q[0], yap_q[1], used_source_ids, used_texts, dict(yap_intervals)),
         harvest_parquet_v4.spawn(v2.AMI, stage_id, ami_q[0], ami_q[1], eval_speakers, used_source_ids, used_texts),
         harvest_parquet_v4.spawn(v2.LIBRI, stage_id, lib_q[0], lib_q[1], eval_speakers, used_source_ids, used_texts),
     ]
 
-    # Copy & migrate all 2,525 verified v3 audio train clips while real harvesters run
+    # Copy & migrate all 2,525 verified v3 audio train clips in parallel while real harvesters run
     retained: list[dict[str, Any]] = []
     if not smoke:
-        for row in v3_train_audio:
+        def _copy_and_migrate(row: dict[str, Any]) -> dict[str, Any]:
             src_wav = source_v3 / "wavs" / (row["clip_id"] + ".wav")
             new_cid = row["clip_id"].replace("_v3_", "_v4_r_", 1)
             if new_cid == row["clip_id"]:
                 new_cid = "train_v4_r_" + row["clip_id"]
             shutil.copyfile(src_wav, stage / "wavs" / (new_cid + ".wav"))
-            migrated = add_single_tool_trace(
+            return add_single_tool_trace(
                 {
                     **row,
                     "clip_id": new_cid,
@@ -605,7 +628,9 @@ def build_v4(*, smoke: bool, git_sha: str, code_hashes: dict[str, str]) -> dict[
                     "wav_path": str(target / "wavs" / (new_cid + ".wav")),
                 }
             )
-            retained.append(migrated)
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            retained = list(pool.map(_copy_and_migrate, v3_train_audio))
         _commit_with_retry()
         print(f"Retained and migrated {len(retained)} verified v3 train audio clips ({time.monotonic() - started:.1f}s)", flush=True)
 

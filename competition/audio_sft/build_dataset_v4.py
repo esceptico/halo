@@ -55,9 +55,9 @@ NEW_TTS_QUOTAS = {
     "delegate_bg": 950,
 }
 NEW_REAL_HARD_NEG = {
-    v2.OPEN_YAP: 200,
-    v2.AMI: 275,
-    v2.LIBRI: 200,
+    v2.OPEN_YAP: 150,
+    v2.AMI: 300,
+    v2.LIBRI: 225,
 }
 HYBRID_REAL_STEM_QUOTAS = {
     "general_qa": 850,
@@ -66,9 +66,9 @@ HYBRID_REAL_STEM_QUOTAS = {
     "delegate_bg": 250,
 }
 REAL_STEM_POOL_COUNTS = {
-    v2.OPEN_YAP: 550,
-    v2.AMI: 1200,
-    v2.LIBRI: 900,
+    v2.OPEN_YAP: 250,
+    v2.AMI: 1350,
+    v2.LIBRI: 1050,
 }  # 2,650 total real-speech stems across slices
 
 # 20 distinct train voice designs (strictly disjoint from v2/v3 eval voices)
