@@ -1,0 +1,232 @@
+"""Stripped-wrapper 200 ms continuous streaming compiler for Gemma 4 raw-audio SFT.
+
+Instead of wrapping every 200 ms audio tick in full `<|turn>user` / `<|audio>` / `<audio|>` /
+`<|turn>model` chat turns (which degrades Gemma 4 audio comprehension), this compiler opens
+a single continuous `<|audio>` stream and interleaves:
+  - 5 raw-audio soft tokens (`audio_token_id=258881`, 40 ms each = 200 ms)
+  - optional `[bg] ...` background results (masked from loss)
+  - a single-token wait marker (`.`) or a `<say> ...\n` / `<delegate> ...\n` action.
+"""
+
+from __future__ import annotations
+
+import array
+import re
+import wave
+from pathlib import Path
+from typing import Any, Protocol
+
+from competition.audio_sft.tick_compiler import SAMPLE_RATE, TICK_MS, time_to_tick
+
+AUDIO_TOKEN_ID = 258881
+AUDIO_BOS_TOKEN_ID = 256000
+AUDIO_SAMPLES_PER_TOKEN = 640
+AUDIO_TOKENS_PER_TICK = (SAMPLE_RATE * TICK_MS // 1000) // AUDIO_SAMPLES_PER_TOKEN  # 5
+STREAM_WAIT_TOKEN = "."
+
+
+class TokenizerLike(Protocol):
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]: ...
+
+
+def adapt_system_prompt_for_stream(system_prompt: str) -> str:
+    """Adapt a tick-based system prompt to the stripped-wrapper `.` wait format.
+
+    Preserves strict train/eval prompt disjointness by applying a deterministic token-level
+    substitution of `<wait>` -> `.`.
+    """
+    adapted = re.sub(r"<wait>", STREAM_WAIT_TOKEN, system_prompt)
+    return adapted
+
+
+def load_tick_wavs_float32(tick_paths: list[str | Path]) -> list[float]:
+    """Load and concatenate 200 ms mono 16-bit 16 kHz PCM tick WAVs into float32 [-1, 1]."""
+    samples_per_tick = SAMPLE_RATE * TICK_MS // 1000
+    out: list[float] = []
+    for p in tick_paths:
+        with wave.open(str(p), "rb") as wf:
+            if wf.getnchannels() != 1 or wf.getsampwidth() != 2 or wf.getframerate() != SAMPLE_RATE:
+                raise ValueError(
+                    f"Unexpected WAV format at {p}: ch={wf.getnchannels()} "
+                    f"sw={wf.getsampwidth()} sr={wf.getframerate()}"
+                )
+            raw = wf.readframes(wf.getnframes())
+        arr = array.array("h")
+        arr.frombytes(raw)
+        # Ensure exact 3200 samples per 200 ms tick
+        if len(arr) < samples_per_tick:
+            arr.extend([0] * (samples_per_tick - len(arr)))
+        elif len(arr) > samples_per_tick:
+            arr = arr[:samples_per_tick]
+        out.extend(v / 32768.0 for v in arr)
+    return out
+
+
+def build_stream_prefix_ids(processor: Any, system_prompt: str) -> list[int]:
+    """Build the Gemma 4 prefix token IDs up to and including the single `<|audio>` opener."""
+    adapted = adapt_system_prompt_for_stream(system_prompt)
+    messages = [
+        {"role": "system", "content": [{"type": "text", "text": adapted}]},
+        {"role": "user", "content": [{"type": "audio"}]},
+    ]
+    prompt_text = processor.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=False,
+    )
+    # `apply_chat_template` emits `<|audio|>` as the placeholder before processor expansion;
+    # slice right before `<|audio|>` and append the single `<|audio>` (`256000`) stream opener.
+    if "<|audio>" in prompt_text:
+        prefix_text = prompt_text[: prompt_text.find("<|audio>") + len("<|audio>")]
+        ids = processor.tokenizer.encode(prefix_text, add_special_tokens=False)
+    elif "<|audio|>" in prompt_text:
+        prefix_text = prompt_text[: prompt_text.find("<|audio|>")]
+        ids = processor.tokenizer.encode(prefix_text, add_special_tokens=False)
+        ids.append(AUDIO_BOS_TOKEN_ID)
+    else:
+        raise ValueError(
+            f"Expected '<|audio>' or '<|audio|>' in Gemma 4 chat template, got: {prompt_text!r}"
+        )
+    if not ids or ids[-1] != AUDIO_BOS_TOKEN_ID:
+        if AUDIO_BOS_TOKEN_ID in ids:
+            ids = ids[: ids.index(AUDIO_BOS_TOKEN_ID) + 1]
+        else:
+            ids.append(AUDIO_BOS_TOKEN_ID)
+    return ids
+
+
+def resolve_stream_special_ids(tokenizer: TokenizerLike) -> tuple[int, int]:
+    """Return `(wait_token_id, newline_token_id)` and verify both are single tokens."""
+    wait_ids = tokenizer.encode(STREAM_WAIT_TOKEN, add_special_tokens=False)
+    if len(wait_ids) != 1:
+        raise ValueError(f"Expected single token for {STREAM_WAIT_TOKEN!r}, got {wait_ids}")
+    nl_ids = tokenizer.encode("\n", add_special_tokens=False)
+    if len(nl_ids) != 1:
+        raise ValueError(f"Expected single token for newline, got {nl_ids}")
+    return int(wait_ids[0]), int(nl_ids[0])
+
+
+def build_stream_sequence(
+    record: dict[str, Any],
+    tokenizer: TokenizerLike,
+    prefix_ids: list[int],
+    wait_token_id: int,
+    newline_token_id: int,
+    *,
+    audio_token_id: int = AUDIO_TOKEN_ID,
+    audio_tokens_per_tick: int = AUDIO_TOKENS_PER_TICK,
+    wait_weight: float = 0.2,
+    action_weight: float = 1.0,
+    tick_ms: int = TICK_MS,
+) -> dict[str, Any]:
+    """Compile one clip record into stripped-wrapper streaming token arrays for weighted SFT.
+
+    Returns a dict with:
+      - `input_ids`: list[int]
+      - `labels`: list[int] (`-100` on prefix, audio tokens, and `[bg]` injections)
+      - `loss_weights`: list[float] (`0.0` on masked, `wait_weight` on `.`, `action_weight` on actions)
+      - `mm_token_type_ids`: list[int] (`3` on audio tokens, `0` elsewhere)
+      - `is_wait_mask`: list[bool] (True on supervised wait tokens)
+      - `is_action_mask`: list[bool] (True on supervised `<say>`/`<delegate>` tokens)
+      - `n_ticks`, `n_audio_tokens`, `n_wait_tokens`, `n_action_tokens`
+    """
+    tick_paths = record.get("tick_paths") or []
+    n_ticks = len(tick_paths)
+    if n_ticks <= 0:
+        raise ValueError(f"Clip {record.get('clip_id')} has no tick_paths")
+
+    action_by_tick: dict[int, str] = {}
+    for ev in record.get("events", []):
+        k = min(max(0, time_to_tick(float(ev["t"]), tick_ms=tick_ms)), n_ticks - 1)
+        action_by_tick[k] = str(ev["action"]).strip()
+
+    bg_by_tick: dict[int, list[str]] = {}
+    for bg in record.get("bg_injections", []):
+        k = min(max(0, time_to_tick(float(bg["t"]), tick_ms=tick_ms)), n_ticks - 1)
+        bg_by_tick.setdefault(k, []).append(str(bg["text"]).strip())
+
+    input_ids: list[int] = list(prefix_ids)
+    labels: list[int] = [-100] * len(prefix_ids)
+    loss_weights: list[float] = [0.0] * len(prefix_ids)
+    mm_token_type_ids: list[int] = [0] * len(prefix_ids)
+    is_wait_mask: list[bool] = [False] * len(prefix_ids)
+    is_action_mask: list[bool] = [False] * len(prefix_ids)
+
+    n_audio_tokens = 0
+    n_wait_tokens = 0
+    n_action_tokens = 0
+
+    for idx in range(n_ticks):
+        # 1) 200 ms raw-audio soft tokens (5 tokens = 3200 samples)
+        input_ids.extend([audio_token_id] * audio_tokens_per_tick)
+        labels.extend([-100] * audio_tokens_per_tick)
+        loss_weights.extend([0.0] * audio_tokens_per_tick)
+        mm_token_type_ids.extend([3] * audio_tokens_per_tick)
+        is_wait_mask.extend([False] * audio_tokens_per_tick)
+        is_action_mask.extend([False] * audio_tokens_per_tick)
+        n_audio_tokens += audio_tokens_per_tick
+
+        # 2) Optional background result injection (masked from loss)
+        if idx in bg_by_tick:
+            bg_text = "\n" + "\n".join(bg_by_tick[idx]) + "\n"
+            bg_ids = tokenizer.encode(bg_text, add_special_tokens=False)
+            input_ids.extend(bg_ids)
+            labels.extend([-100] * len(bg_ids))
+            loss_weights.extend([0.0] * len(bg_ids))
+            mm_token_type_ids.extend([0] * len(bg_ids))
+            is_wait_mask.extend([False] * len(bg_ids))
+            is_action_mask.extend([False] * len(bg_ids))
+
+        # 3) Supervised model action at tick `idx`
+        act_text = action_by_tick.get(idx)
+        if not act_text or act_text == "<wait>":
+            input_ids.append(wait_token_id)
+            labels.append(wait_token_id)
+            loss_weights.append(wait_weight)
+            mm_token_type_ids.append(0)
+            is_wait_mask.append(True)
+            is_action_mask.append(False)
+            n_wait_tokens += 1
+        else:
+            # Encode body and newline separately so trailing punctuation never merges with `\n`
+            act_ids = tokenizer.encode(act_text, add_special_tokens=False) + [newline_token_id]
+            input_ids.extend(act_ids)
+            labels.extend(act_ids)
+            loss_weights.extend([action_weight] * len(act_ids))
+            mm_token_type_ids.extend([0] * len(act_ids))
+            is_wait_mask.extend([False] * len(act_ids))
+            is_action_mask.extend([True] * len(act_ids))
+            n_action_tokens += len(act_ids)
+
+    expected_audio = n_ticks * audio_tokens_per_tick
+    if n_audio_tokens != expected_audio:
+        raise AssertionError(f"Audio token mismatch: {n_audio_tokens} != {expected_audio}")
+
+    return {
+        "clip_id": record["clip_id"],
+        "split": record.get("split", ""),
+        "slice": record.get("slice", ""),
+        "input_ids": input_ids,
+        "labels": labels,
+        "loss_weights": loss_weights,
+        "mm_token_type_ids": mm_token_type_ids,
+        "is_wait_mask": is_wait_mask,
+        "is_action_mask": is_action_mask,
+        "n_ticks": n_ticks,
+        "n_audio_tokens": n_audio_tokens,
+        "n_wait_tokens": n_wait_tokens,
+        "n_action_tokens": n_action_tokens,
+    }
+
+
+def normalize_stream_action_for_eval(raw_text: str) -> str:
+    """Convert a raw stripped-wrapper tick output into `eval_metrics.parse_action` format."""
+    s = (raw_text or "").strip()
+    if not s:
+        return ""
+    if s == STREAM_WAIT_TOKEN:
+        return "<wait>"
+    first_line = s.splitlines()[0].strip()
+    if first_line == STREAM_WAIT_TOKEN:
+        return "<wait>"
+    return first_line
