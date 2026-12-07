@@ -26,6 +26,7 @@ from transformers import AutoModelForImageTextToText, AutoProcessor, get_cosine_
 from competition.audio_sft.stream_compiler import (
     AUDIO_TOKEN_ID,
     NATIVE_STREAM_FORMAT,
+    SINGLE_TOOL_STREAM_FORMAT,
     build_stream_prefix_ids,
     build_stream_sequence,
     build_text_replay_sequence,
@@ -89,23 +90,29 @@ def prepare_dataset(
     ]
     fe = processor.feature_extractor
     wait_id, nl_id = resolve_stream_special_ids(processor.tokenizer)
-    if any(rec.get("stream_format") == NATIVE_STREAM_FORMAT for rec in records):
+    native_formats = (NATIVE_STREAM_FORMAT, SINGLE_TOOL_STREAM_FORMAT)
+    if any(rec.get("stream_format") in native_formats for rec in records):
         print(f"Native Gemma 4 tool tokenizer: {verify_native_tool_tokenizer(processor.tokenizer)}", flush=True)
-    prefix_cache: dict[tuple[str, bool], list[int]] = {}
+    prefix_cache: dict[tuple[str, bool, bool], list[int]] = {}
     examples: list[dict[str, Any]] = []
+    t_prep = time.time()
 
-    for rec in records:
+    for idx, rec in enumerate(records, start=1):
         sys_prompt = str(rec["system_prompt"])
-        native = rec.get("stream_format") == NATIVE_STREAM_FORMAT
+        fmt = rec.get("stream_format")
+        single_tool = fmt == SINGLE_TOOL_STREAM_FORMAT
+        native = fmt in native_formats
         audio_args = {}
         if rec.get("modality") == "text":
             if not native:
                 raise ValueError("Text replay requires native stream format")
             seq = build_text_replay_sequence(rec, processor, action_weight=action_weight)
         else:
-            cache_key = sys_prompt, native
+            cache_key = (sys_prompt, native, single_tool)
             if cache_key not in prefix_cache:
-                prefix_cache[cache_key] = build_stream_prefix_ids(processor, sys_prompt, native=native)
+                prefix_cache[cache_key] = build_stream_prefix_ids(
+                    processor, sys_prompt, native=native, single_tool=single_tool
+                )
             seq = build_stream_sequence(
                 rec,
                 processor.tokenizer,
@@ -141,6 +148,8 @@ def prepare_dataset(
                 "n_action_tokens": seq["n_action_tokens"],
             }
         )
+        if idx % 1000 == 0 or idx == len(records):
+            print(f"  [prepare] {idx}/{len(records)} rows ({time.time() - t_prep:.1f}s)", flush=True)
 
     return examples
 

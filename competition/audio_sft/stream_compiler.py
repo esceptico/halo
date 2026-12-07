@@ -27,6 +27,7 @@ AUDIO_SAMPLES_PER_TOKEN = 640
 AUDIO_TOKENS_PER_TICK = (SAMPLE_RATE * TICK_MS // 1000) // AUDIO_SAMPLES_PER_TOKEN  # 5
 STREAM_WAIT_TOKEN = "."
 NATIVE_STREAM_FORMAT = "v3"
+SINGLE_TOOL_STREAM_FORMAT = "v4"
 GEMMA4_REVISION = "43c9d014b231474fa7212dbb48a762566c2b255d"
 TOOL_OPEN, TOOL_CLOSE = "<|tool>", "<tool|>"
 CALL_OPEN, CALL_CLOSE = "<|tool_call>", "<tool_call|>"
@@ -52,6 +53,13 @@ def _tool_declaration(name: str, description: str, query_description: str) -> st
 TOOL_DECLARATIONS = (
     _tool_declaration("delegate", "Start background work.", "The background request."),
     _tool_declaration("cancel", "Cancel an active background task.", "The background request to cancel."),
+)
+SINGLE_TOOL_DECLARATIONS = (
+    _tool_declaration(
+        "delegate",
+        "Start, update, or cancel background work.",
+        "The background request, including any update or cancellation.",
+    ),
 )
 
 
@@ -162,10 +170,14 @@ def stream_bg_by_tick(record: dict[str, Any], tick_ms: int = TICK_MS) -> dict[in
     return grouped
 
 
-def build_stream_prefix_ids(processor: Any, system_prompt: str, *, native: bool = False) -> list[int]:
+def build_stream_prefix_ids(
+    processor: Any, system_prompt: str, *, native: bool = False, single_tool: bool = False
+) -> list[int]:
     """Build the Gemma 4 prefix token IDs up to and including the single `<|audio>` opener."""
     adapted = adapt_system_prompt_for_stream(system_prompt)
-    if native:
+    if single_tool:
+        adapted += "\n" + "".join(SINGLE_TOOL_DECLARATIONS)
+    elif native:
         adapted += "\n" + "".join(TOOL_DECLARATIONS)
     messages = [
         {"role": "system", "content": [{"type": "text", "text": adapted}]},
@@ -201,7 +213,8 @@ def build_text_replay_sequence(
     record: dict[str, Any], processor: Any, *, action_weight: float
 ) -> dict[str, Any]:
     """Use the same system/tool context and supervise only the assistant answer."""
-    adapted = adapt_system_prompt_for_stream(record["system_prompt"]) + "\n" + "".join(TOOL_DECLARATIONS)
+    decls = SINGLE_TOOL_DECLARATIONS if record.get("stream_format") == SINGLE_TOOL_STREAM_FORMAT else TOOL_DECLARATIONS
+    adapted = adapt_system_prompt_for_stream(record["system_prompt"]) + "\n" + "".join(decls)
     prompt = processor.apply_chat_template(
         [
             {"role": "system", "content": [{"type": "text", "text": adapted}]},
@@ -265,18 +278,22 @@ def build_stream_sequence(
     if n_ticks <= 0:
         raise ValueError(f"Clip {record.get('clip_id')} has no audio ticks")
 
+    stream_fmt = record.get("stream_format")
+    is_native_fmt = stream_fmt in (NATIVE_STREAM_FORMAT, SINGLE_TOOL_STREAM_FORMAT)
     action_by_tick: dict[int, str] = {}
     for ev in record.get("events", []):
         k = stream_event_tick(record, float(ev["t"]), tick_ms)
         if k in action_by_tick and not record.get("tick_paths"):
             raise ValueError(f"Clip {record['clip_id']} has multiple actions on tick {k}")
         action = str(ev["action"]).strip()
-        if record.get("stream_format") == NATIVE_STREAM_FORMAT and action.startswith("<delegate>"):
+        if is_native_fmt and action.startswith("<delegate>"):
             raise ValueError(f"Legacy tool call in native stream {record['clip_id']}")
+        if stream_fmt == SINGLE_TOOL_STREAM_FORMAT and "call:cancel" in action:
+            raise ValueError(f"Forbidden call:cancel in single-tool stream {record['clip_id']}")
         action_by_tick[k] = action
 
     bg_by_tick = stream_bg_by_tick(record, tick_ms)
-    if record.get("stream_format") == NATIVE_STREAM_FORMAT and any(
+    if is_native_fmt and any(
         not (line.startswith(RESPONSE_OPEN) and line.endswith(RESPONSE_CLOSE))
         for lines in bg_by_tick.values() for line in lines
     ):
