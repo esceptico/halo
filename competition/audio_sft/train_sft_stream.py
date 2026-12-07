@@ -25,10 +25,13 @@ from transformers import AutoModelForImageTextToText, AutoProcessor, get_cosine_
 
 from competition.audio_sft.stream_compiler import (
     AUDIO_TOKEN_ID,
+    NATIVE_STREAM_FORMAT,
     build_stream_prefix_ids,
     build_stream_sequence,
+    build_text_replay_sequence,
     iter_stream_audio,
     resolve_stream_special_ids,
+    verify_native_tool_tokenizer,
 )
 from competition.audio_sft.trackio_live import DEFAULT_PROJECT, METRIC_NAMES, LiveTrackioLogger
 
@@ -86,35 +89,42 @@ def prepare_dataset(
     ]
     fe = processor.feature_extractor
     wait_id, nl_id = resolve_stream_special_ids(processor.tokenizer)
-    prefix_cache: dict[str, list[int]] = {}
+    if any(rec.get("stream_format") == NATIVE_STREAM_FORMAT for rec in records):
+        print(f"Native Gemma 4 tool tokenizer: {verify_native_tool_tokenizer(processor.tokenizer)}", flush=True)
+    prefix_cache: dict[tuple[str, bool], list[int]] = {}
     examples: list[dict[str, Any]] = []
 
     for rec in records:
         sys_prompt = str(rec["system_prompt"])
-        if sys_prompt not in prefix_cache:
-            prefix_cache[sys_prompt] = build_stream_prefix_ids(processor, sys_prompt)
-        seq = build_stream_sequence(
-            rec,
-            processor.tokenizer,
-            prefix_ids=prefix_cache[sys_prompt],
-            wait_token_id=wait_id,
-            newline_token_id=nl_id,
-            audio_token_id=AUDIO_TOKEN_ID,
-            wait_weight=wait_weight,
-            action_weight=action_weight,
-        )
-
-        pcm = np.asarray(list(iter_stream_audio(rec)), dtype=np.float32).reshape(-1)
-        fe_out = fe([pcm], sampling_rate=16_000, return_tensors="pt")
-        input_features = fe_out["input_features"]
-        input_features_mask = fe_out["input_features_mask"]
-
-        n_frames = int(input_features_mask.sum().item())
-        if n_frames != seq["n_audio_tokens"]:
-            raise AssertionError(
-                f"Clip {rec['clip_id']}: audio tokens ({seq['n_audio_tokens']}) != "
-                f"input_features valid frames ({n_frames})"
+        native = rec.get("stream_format") == NATIVE_STREAM_FORMAT
+        audio_args = {}
+        if rec.get("modality") == "text":
+            if not native:
+                raise ValueError("Text replay requires native stream format")
+            seq = build_text_replay_sequence(rec, processor, action_weight=action_weight)
+        else:
+            cache_key = sys_prompt, native
+            if cache_key not in prefix_cache:
+                prefix_cache[cache_key] = build_stream_prefix_ids(processor, sys_prompt, native=native)
+            seq = build_stream_sequence(
+                rec,
+                processor.tokenizer,
+                prefix_ids=prefix_cache[cache_key],
+                wait_token_id=wait_id,
+                newline_token_id=nl_id,
+                audio_token_id=AUDIO_TOKEN_ID,
+                wait_weight=wait_weight,
+                action_weight=action_weight,
             )
+            pcm = np.asarray(list(iter_stream_audio(rec)), dtype=np.float32).reshape(-1)
+            fe_out = fe([pcm], sampling_rate=16_000, return_tensors="pt")
+            audio_args = {k: fe_out[k] for k in ("input_features", "input_features_mask")}
+            n_frames = int(audio_args["input_features_mask"].sum().item())
+            if n_frames != seq["n_audio_tokens"]:
+                raise AssertionError(
+                    f"Clip {rec['clip_id']}: audio tokens ({seq['n_audio_tokens']}) != "
+                    f"input_features valid frames ({n_frames})"
+                )
 
         examples.append(
             {
@@ -126,8 +136,7 @@ def prepare_dataset(
                 "mm_token_type_ids": torch.tensor([seq["mm_token_type_ids"]], dtype=torch.long),
                 "is_wait_mask": torch.tensor([seq["is_wait_mask"]], dtype=torch.bool),
                 "is_action_mask": torch.tensor([seq["is_action_mask"]], dtype=torch.bool),
-                "input_features": input_features,
-                "input_features_mask": input_features_mask,
+                "audio_args": audio_args,
                 "n_wait_tokens": seq["n_wait_tokens"],
                 "n_action_tokens": seq["n_action_tokens"],
             }
@@ -168,7 +177,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
 
-    processor = AutoProcessor.from_pretrained(args.model_id)
+    revision = getattr(args, "model_revision", None)
+    processor = AutoProcessor.from_pretrained(args.model_id, revision=revision)
     examples = prepare_dataset(
         Path(args.train_meta),
         processor,
@@ -187,6 +197,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
     model = AutoModelForImageTextToText.from_pretrained(
         args.model_id,
+        revision=revision,
         dtype=torch.bfloat16,
         device_map="cuda:0",
         attn_implementation="sdpa",
@@ -258,16 +269,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             mm_token_type_ids = ex["mm_token_type_ids"].to(device)
             is_wait_mask = ex["is_wait_mask"].to(device)
             is_action_mask = ex["is_action_mask"].to(device)
-            input_features = ex["input_features"].to(device, dtype=torch.bfloat16)
-            input_features_mask = ex["input_features_mask"].to(device)
+            audio_args = {
+                key: value.to(device, dtype=torch.bfloat16) if key == "input_features" else value.to(device)
+                for key, value in ex["audio_args"].items()
+            }
             attention_mask = torch.ones_like(input_ids)
 
             outputs = model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
                 mm_token_type_ids=mm_token_type_ids,
-                input_features=input_features,
-                input_features_mask=input_features_mask,
+                **audio_args,
                 use_cache=False,
             )
             loss, w_loss, a_loss = compute_weighted_lm_loss(
@@ -368,11 +380,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "wait_weight": args.wait_weight,
         "lora_r": args.lora_r,
         "lora_alpha": args.lora_alpha,
-        "n_train_clips": len(examples),
+        "n_train_clips": sum(bool(ex["audio_args"]) for ex in examples),
+        "n_train_text_rows": sum(not ex["audio_args"] for ex in examples),
         "initial_loss": history[0]["loss"] if history else None,
         "final_loss": history[-1]["loss"] if history else None,
         "final_wait_loss": history[-1]["wait_loss"] if history else None,
         "final_action_loss": history[-1]["action_loss"] if history else None,
+        "trackio": (
+            {"space_id": trackio.space_id, "steps_acknowledged": trackio.sent} if trackio is not None else None
+        ),
         "history": history,
     }
     (out_dir / "train_metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
@@ -387,6 +403,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Stripped-wrapper 200 ms streaming SFT trainer.")
     p.add_argument("--model-id", default="google/gemma-4-12B-it")
+    p.add_argument("--model-revision")
     p.add_argument("--train-meta", default="/mnt/data/halo_audio_v1/train_meta.jsonl")
     p.add_argument(
         "--output-dir", default="/mnt/data/halo_audio_v1/checkpoints/gemma4-12b-audio-sft-v3-stream"

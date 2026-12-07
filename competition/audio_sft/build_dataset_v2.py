@@ -303,14 +303,19 @@ def build_voice(i: int, split: str) -> tuple[str, str, str | None]:
     return DESIGN, f"qwen:design:{split}:{index:02d}", DESIGNS[split][index]
 
 
-def build_synthetic(split: str) -> list[dict]:
+def build_synthetic(split: str, *, qa_provider=None) -> list[dict]:
     """Build supervised events as offsets from aligned segment ends, never from byte duration."""
     rows = []
     for kind, count in COUNTS[split].items():
         if kind == "hard_neg":
             continue
         for i in range(count):
-            question, reply = build_qa(i + 17 * len(rows) if kind != "general_qa" else i, split)
+            if qa_provider is None:
+                question, reply = build_qa(i + 17 * len(rows) if kind != "general_qa" else i, split)
+            elif kind == "delegate_bg" and (i // len(TASKS) + i % len(TASKS)) % 6 != 4:
+                question, reply = "", ""
+            else:
+                question, reply = qa_provider()
             sub = kind
             delay = None
             cue = None
@@ -318,7 +323,7 @@ def build_synthetic(split: str) -> list[dict]:
             pauses = []
             actions = [(0, 0.25, "<say> " + reply)]
             background = []
-            if kind == "general_qa" and i % 8 == 7:
+            if kind == "general_qa" and i % 8 == 7 and qa_provider is None:
                 segments.append("And could you put that a bit more simply?")
                 pauses = [1.6]
                 actions.append((1, 0.25, "<say> Sure. " + reply))

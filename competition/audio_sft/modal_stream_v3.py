@@ -75,6 +75,8 @@ def _verify_kv_cache_equivalence(
     processor: Any,
     rec: dict[str, Any],
     wait_id: int,
+    *,
+    native: bool = False,
 ) -> float:
     """Verify incremental `past_key_values` forward matches full-sequence forward on 2 ticks."""
     from itertools import islice
@@ -91,7 +93,7 @@ def _verify_kv_cache_equivalence(
 
     device = next(model.parameters()).device
     fe = processor.feature_extractor
-    prefix_ids = build_stream_prefix_ids(processor, str(rec["system_prompt"]))
+    prefix_ids = build_stream_prefix_ids(processor, str(rec["system_prompt"]), native=native)
     with_audio = iter_stream_audio(rec)
     frames = list(islice(with_audio, 2))
     with_audio.close()
@@ -167,6 +169,8 @@ def _rollout_clip_kv_stream(
     nl_id: int,
     eos_ids: set[int],
     max_new_tokens: int = 48,
+    *,
+    native: bool = False,
 ) -> list[dict[str, Any]]:
     """True incremental `past_key_values` 200 ms streaming rollout for one held-out clip."""
     import numpy as np
@@ -186,6 +190,10 @@ def _rollout_clip_kv_stream(
     fe = processor.feature_extractor
     tok = processor.tokenizer
 
+    if native:
+        from competition.audio_sft.stream_eval_v5 import normalize_native_action
+    else:
+        normalize_native_action = normalize_stream_action_for_eval
     n_ticks = stream_tick_count(rec)
     legacy = bool(rec.get("tick_paths"))
     bg_by_tick = stream_bg_by_tick(rec)
@@ -197,14 +205,17 @@ def _rollout_clip_kv_stream(
         # Explicit stale/late results are environmental events independent of the model output.
         dispatched = [
             (e["t"], payload) for e in rec.get("events", [])
-            for kind, payload in [parse_action(e["action"])]
+            for kind, payload in [parse_action(normalize_native_action(e["action"]))]
             if kind == "delegate" and not payload.lower().startswith("cancel ")
         ]
         requests_by_bg_tick: dict[int, list[tuple[str, str | None]]] = {}
         for bg in rec.get("bg_injections", []):
             idx = stream_event_tick(rec, bg["t"])
             text = bg["text"].strip()
-            stale = rec.get("sub_slice") == "stale_bg" or text.startswith("[bg] Late result for canceled request:")
+            stale = (
+                bool(bg.get("stale")) if native else
+                rec.get("sub_slice") == "stale_bg" or text.startswith("[bg] Late result for canceled request:")
+            )
             prior = [payload for t, payload in dispatched if t <= bg["t"]]
             request = None if stale else prior[-1]
             requests_by_bg_tick.setdefault(idx, []).append((text, request))
@@ -264,7 +275,7 @@ def _rollout_clip_kv_stream(
 
             if next_tok == wait_id:
                 pred = {"tick": idx, "text": "<wait>"}
-                if not legacy:
+                if not legacy or native:
                     pred.update(raw_text=".", bg=bg_lines)
                 preds.append(pred)
                 pending_tokens = [wait_id]
@@ -296,10 +307,10 @@ def _rollout_clip_kv_stream(
             else:
                 pending_tokens = [gen_ids[-1], nl_id]
 
-            raw_text = tok.decode(gen_ids, skip_special_tokens=True)
-            norm_text = normalize_stream_action_for_eval(raw_text)
+            raw_text = tok.decode(gen_ids, skip_special_tokens=not native)
+            norm_text = normalize_native_action(raw_text)
             pred = {"tick": idx, "text": norm_text}
-            if not legacy:
+            if not legacy or native:
                 pred.update(raw_text=raw_text, bg=bg_lines)
             preds.append(pred)
 

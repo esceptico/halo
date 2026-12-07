@@ -375,9 +375,13 @@ class ModelRunMeta:
     eval_summary_path: str | None = None
     train_result_path: str | None = None
     notes: str | None = None
+    delta: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        result = asdict(self)
+        if result["delta"] is None:
+            del result["delta"]
+        return result
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ModelRunMeta:
@@ -396,6 +400,7 @@ class ModelRunMeta:
             eval_summary_path=data.get("eval_summary_path"),
             train_result_path=data.get("train_result_path"),
             notes=data.get("notes"),
+            delta=dict(data["delta"]) if data.get("delta") is not None else None,
         )
 
 
@@ -535,6 +540,7 @@ def register_model(
     eval_summary_path: str | None = None,
     train_result_path: str | None = None,
     notes: str | None = None,
+    delta: dict[str, Any] | None = None,
     registry_path: Path = MODELS_REGISTRY_PATH,
     datasets_registry_path: Path = DATASETS_REGISTRY_PATH,
     run_meta_out_path: Path | None = None,
@@ -582,6 +588,7 @@ def register_model(
         eval_summary_path=eval_summary_path,
         train_result_path=train_result_path,
         notes=notes,
+        delta=dict(delta) if delta is not None else None,
     )
 
     append_jsonl_record(registry_path, meta.to_dict())
@@ -698,6 +705,7 @@ def main(argv: list[str] | None = None) -> int:
             eval_summary_path=data.get("eval_summary_path"),
             train_result_path=data.get("train_result_path"),
             notes=data.get("notes"),
+            delta=data.get("delta"),
             registry_path=args.registry_dir / "models.jsonl",
             datasets_registry_path=args.registry_dir / "datasets.jsonl",
             run_meta_out_path=args.write_meta,
