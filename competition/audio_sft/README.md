@@ -24,3 +24,19 @@ modal run competition/audio_sft/modal_data_gen.py --mode build
 # 3. Run base eval, Halo LoRA SFT training, and SFT checkpoint eval on H100
 modal run competition/audio_sft/modal_train_eval.py --mode all
 ```
+
+## Live training metrics
+
+The streaming trainer defaults to `--report_to=none`, even when `TRACKIO_SPACE_ID` is set.
+To stream optimizer steps, set `HF_TOKEN` to a Hugging Face token with write access and pass
+`--report_to=trackio --trackio-space-id OWNER/SPACE --trackio-run-name RUN` to
+`train_sft_stream.py`. If `TRACKIO_SPACE_ID` is set, omit `--trackio-space-id`.
+The logger checks that the Space is private and batches every five steps without installing Trackio.
+
+For a run that has already started, set `HF_TOKEN` and `TRACKIO_SPACE_ID` and tail its log:
+
+```bash
+python competition/audio_sft/trackio_live.py --tail-log /path/to/train.log --run-name RUN --follow
+```
+
+Use `--once` to upload one snapshot. The tailer uses only the steps printed in the log.

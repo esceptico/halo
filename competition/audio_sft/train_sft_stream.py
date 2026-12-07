@@ -5,11 +5,13 @@ streams compiled by `stream_compiler.py`, keeping every tick supervised with per
 loss weights (`wait_weight` on `.` wait ticks vs `1.0` on `<say>` / `<delegate>` actions).
 """
 
+# ruff: noqa: T201
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import os
 import random
 import time
 from pathlib import Path
@@ -28,6 +30,7 @@ from competition.audio_sft.stream_compiler import (
     iter_stream_audio,
     resolve_stream_special_ids,
 )
+from competition.audio_sft.trackio_live import DEFAULT_PROJECT, METRIC_NAMES, LiveTrackioLogger
 
 
 def compute_weighted_lm_loss(
@@ -133,7 +136,32 @@ def prepare_dataset(
     return examples
 
 
+def configure_trackio(args: argparse.Namespace) -> LiveTrackioLogger | None:
+    """Create a logger only for explicitly opted-in training runs."""
+    if getattr(args, "report_to", "none") != "trackio":
+        return None
+    space_id = getattr(args, "trackio_space_id", None) or os.getenv("TRACKIO_SPACE_ID")
+    token = os.getenv("HF_WRITE_TOKEN") or os.getenv("HF_TOKEN")
+    if not space_id or not token:
+        raise ValueError("Trackio reporting requires a Space ID and HF_TOKEN or HF_WRITE_TOKEN")
+    return LiveTrackioLogger(
+        space_id,
+        DEFAULT_PROJECT,
+        getattr(args, "trackio_run_name", None) or Path(args.output_dir).name,
+        {
+            "model_id": args.model_id,
+            "epochs": args.epochs,
+            "grad_accum": args.grad_accum,
+            "wait_weight": args.wait_weight,
+            "lora_r": args.lora_r,
+            "lr": args.lr,
+        },
+        token=token,
+    )
+
+
 def train(args: argparse.Namespace) -> dict[str, Any]:
+    trackio = configure_trackio(args)
     t0 = time.time()
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -300,6 +328,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "train/lr": cur_lr,
                 })
                 history.append(rec_log)
+                if trackio is not None:
+                    trackio.log(global_step, {key: rec_log[key] for key in METRIC_NAMES})
                 if global_step == 1 or global_step % 5 == 0 or global_step == total_steps:
                     print(
                         f"  step {global_step:3d}/{total_steps} (ep {epoch}) | "
@@ -321,6 +351,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             f"({time.time() - t0:.1f}s) ===",
             flush=True,
         )
+
+    if trackio is not None:
+        trackio.flush(force=True)
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -370,6 +403,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lora-alpha", type=int, default=32)
     p.add_argument("--lora-dropout", type=float, default=0.05)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--report_to", choices=("none", "trackio"), default="none")
+    p.add_argument("--trackio-space-id", help="Private owner/space ID (defaults to TRACKIO_SPACE_ID)")
+    p.add_argument("--trackio-run-name", help="Trackio run name (defaults to the output directory name)")
     return p.parse_args()
 
 
