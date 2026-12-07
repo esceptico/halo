@@ -26,7 +26,7 @@ DATA = Path("/mnt/data/halo_audio_v3")
 CHECKPOINT = DATA / "checkpoints/gemma4-12b-audio-sft-v5-stream"
 OUT = DATA / "eval"
 SPACE_ID = "esceptico/halo-interaction-trackio"
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[2] if modal.is_local() else Path("/workspace")
 app = modal.App("halo-audio-stream-v5")
 
 
