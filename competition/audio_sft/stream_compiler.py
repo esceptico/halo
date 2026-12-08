@@ -305,6 +305,7 @@ def build_stream_sequence(
     mm_token_type_ids: list[int] = [0] * len(prefix_ids)
     is_wait_mask: list[bool] = [False] * len(prefix_ids)
     is_action_mask: list[bool] = [False] * len(prefix_ids)
+    tick_positions: list[int] = []
 
     n_audio_tokens = 0
     n_wait_tokens = 0
@@ -332,6 +333,7 @@ def build_stream_sequence(
             is_action_mask.extend([False] * len(bg_ids))
 
         # 3) Supervised model action at tick `idx`
+        tick_positions.append(len(input_ids))
         act_text = action_by_tick.get(idx)
         if not act_text or act_text == "<wait>":
             input_ids.append(wait_token_id)
@@ -366,6 +368,7 @@ def build_stream_sequence(
         "mm_token_type_ids": mm_token_type_ids,
         "is_wait_mask": is_wait_mask,
         "is_action_mask": is_action_mask,
+        "tick_positions": tick_positions,
         "n_ticks": n_ticks,
         "n_audio_tokens": n_audio_tokens,
         "n_wait_tokens": n_wait_tokens,
