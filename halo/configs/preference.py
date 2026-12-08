@@ -233,3 +233,53 @@ class SMPOConfig(
         require_finite(owner, ge=0.5, lt=1, **present(upper_clip_percentile=self.upper_clip_percentile))
         require_finite(owner, lt=0, why=" (log probabilities are <= 0)", **present(min_log_prob=self.min_log_prob))
         require_finite(owner, ge=0, le=1, chosen_sft_ratio=self.chosen_sft_ratio)
+
+
+@dataclass
+class AudioStreamDPOScriptArguments(CommonScriptArguments):
+    """Script arguments for tick-boundary audio-stream DPO calibration."""
+
+    PROJECT_NAME: ClassVar[str] = "audio-stream-dpo"
+
+    base_adapter_path: str | None = field(
+        default=None,
+        metadata={
+            "help": "Optional SFT LoRA adapter directory merged into the base weights before attaching the DPO adapter, "
+            "so disable_adapter() recovers the exact SFT reference policy."
+        },
+    )
+    dpo_beta: float = field(
+        default=0.7,
+        metadata={"help": "Temperature scaling the tick-boundary preference log-odds delta."},
+    )
+    sft_anchor_weight: float = field(
+        default=0.15,
+        metadata={"help": "Weight of the weighted SFT anchor loss added beside the tick-boundary DPO loss."},
+    )
+    audio_stream_wait_weight: float = field(
+        default=0.35,
+        metadata={"help": "Per-token weight on '.' wait ticks inside the SFT anchor loss."},
+    )
+    audio_stream_action_weight: float = field(
+        default=1.0,
+        metadata={"help": "Per-token weight on action and text-replay tokens inside the SFT anchor loss."},
+    )
+    dpo_quotas: dict[str, int] | None = field(
+        default=None,
+        metadata={"help": "Optional per-slice row quotas for stratified DPO sampling; unset uses DEFAULT_DPO_QUOTAS."},
+    )
+
+    def _validate_fields(self) -> None:
+        super()._validate_fields()
+        owner = type(self).__name__
+        require_finite(
+            owner,
+            gt=0,
+            dpo_beta=self.dpo_beta,
+            audio_stream_wait_weight=self.audio_stream_wait_weight,
+            audio_stream_action_weight=self.audio_stream_action_weight,
+        )
+        require_finite(owner, ge=0, sft_anchor_weight=self.sft_anchor_weight)
+        if self.dpo_quotas is not None:
+            for slice_name, quota in self.dpo_quotas.items():
+                require_int(owner, ge=1, **{f"dpo_quotas[{slice_name!r}]": quota})

@@ -1,0 +1,610 @@
+"""Continuous 200 ms raw-audio stream compilation, single-tool validation, and tick-boundary DPO pairing for Gemma 4."""
+
+import array
+import json
+import math
+import random
+import re
+import sys
+import wave
+from collections import defaultdict
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Protocol
+
+import torch
+import torch.nn.functional as F
+from torch.utils.data import Dataset
+
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX, token_logprobs
+
+SAMPLE_RATE = 16_000
+TICK_MS = 200
+SAMPLES_PER_TICK = SAMPLE_RATE * TICK_MS // 1000
+AUDIO_TOKEN_ID = 258881
+AUDIO_BOS_TOKEN_ID = 256000
+AUDIO_SAMPLES_PER_TOKEN = 640
+AUDIO_TOKENS_PER_TICK = SAMPLES_PER_TICK // AUDIO_SAMPLES_PER_TOKEN
+STREAM_WAIT_TOKEN = "."
+NATIVE_STREAM_FORMAT = "v3"
+SINGLE_TOOL_STREAM_FORMAT = "v4"
+TOOL_OPEN = "<|tool>"
+TOOL_CLOSE = "<tool|>"
+CALL_OPEN = "<|tool_call>"
+CALL_CLOSE = "<tool_call|>"
+RESPONSE_OPEN = "<|tool_response>"
+RESPONSE_CLOSE = "<tool_response|>"
+TOOL_QUOTE = '<|"|>'
+
+DEFAULT_DPO_QUOTAS: Mapping[str, int] = MappingProxyType(
+    {
+        "timespeak": 600,
+        "hard_neg": 500,
+        "cuespeak": 350,
+        "general_qa": 350,
+        "delegate_bg": 300,
+        "text_replay": 250,
+    }
+)
+
+_DPO_MINE_TOP_K: Mapping[str, int] = MappingProxyType(
+    {
+        "hard_neg": 4,
+        "cuespeak": 3,
+        "timespeak": 2,
+        "general_qa": 2,
+        "delegate_bg": 2,
+    }
+)
+
+_REAL_SPEECH_SOURCES = ("open-yap", "ami", "librispeech")
+
+
+class TokenizerLike(Protocol):
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]: ...
+
+
+@dataclass(frozen=True)
+class TickPreference:
+    """One binary tick-level preference pair at logit index ``logit_idx`` (``tick_pos - 1``)."""
+
+    logit_idx: int
+    chosen_id: int
+    rejected_id: int
+    weight: float
+    kind: str
+
+
+class AudioStreamDataset(Dataset):
+    """Map-style dataset indexing JSONL audio-stream and text-replay records by integer position."""
+
+    column_names: tuple[str, ...] = ("record_index",)
+
+    def __init__(self, records: Sequence[dict[str, Any]]):
+        self.records: list[dict[str, Any]] = list(records)
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    def __getitem__(self, index: int) -> dict[str, int]:
+        return {"record_index": index}
+
+
+def _tool_string(value: str) -> str:
+    if not value.strip() or "<" in value or "\n" in value or "\r" in value:
+        raise ValueError("Invalid Gemma tool string.")
+    return f"{TOOL_QUOTE}{value}{TOOL_QUOTE}"
+
+
+def _tool_declaration(name: str, description: str, query_description: str) -> str:
+    quote = _tool_string
+    return (
+        f"{TOOL_OPEN}declaration:{name}{{description:{quote(description)},parameters:{{"
+        f"properties:{{query:{{description:{quote(query_description)},type:{quote('STRING')}}}}},"
+        f"required:[{quote('query')}],type:{quote('OBJECT')}}}}}{TOOL_CLOSE}"
+    )
+
+
+TOOL_DECLARATIONS = (
+    _tool_declaration("delegate", "Start background work.", "The background request."),
+    _tool_declaration("cancel", "Cancel an active background task.", "The background request to cancel."),
+)
+SINGLE_TOOL_DECLARATIONS = (
+    _tool_declaration(
+        "delegate",
+        "Start, update, or cancel background work.",
+        "The background request, including any update or cancellation.",
+    ),
+)
+
+
+def load_audio_stream_records(dataset: str | Sequence[str]) -> list[dict[str, Any]]:
+    """Read one or more JSONL manifests into raw audio-stream and text-replay records."""
+    paths = [dataset] if isinstance(dataset, str) else list(dataset)
+    if not paths:
+        raise ValueError("audio_stream_mode requires at least one JSONL dataset path.")
+    records: list[dict[str, Any]] = []
+    for raw_path in paths:
+        path = Path(raw_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Audio stream manifest not found: {path}")
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                records.append(json.loads(line))
+    if not records:
+        raise ValueError(f"Audio stream manifest is empty: {paths}")
+    return records
+
+
+def verify_native_tool_tokenizer(tokenizer: TokenizerLike) -> dict[str, int]:
+    """Verify Gemma 4 native tool tokens each map to a distinct single token id."""
+    tokens = (TOOL_OPEN, TOOL_CLOSE, CALL_OPEN, CALL_CLOSE, RESPONSE_OPEN, RESPONSE_CLOSE, TOOL_QUOTE)
+    ids = {token: tokenizer.encode(token, add_special_tokens=False) for token in tokens}
+    if any(len(parts) != 1 for parts in ids.values()) or len({tuple(parts) for parts in ids.values()}) != len(tokens):
+        raise ValueError(f"Gemma 4 tokenizer does not have distinct native tool tokens: {ids}")
+    return {token: int(parts[0]) for token, parts in ids.items()}
+
+
+def resolve_stream_special_ids(tokenizer: TokenizerLike) -> tuple[int, int]:
+    """Return ``(wait_token_id, newline_token_id)`` and verify both encode to one token."""
+    wait_ids = tokenizer.encode(STREAM_WAIT_TOKEN, add_special_tokens=False)
+    if len(wait_ids) != 1:
+        raise ValueError(f"Expected single token for {STREAM_WAIT_TOKEN!r}, got {wait_ids}")
+    newline_ids = tokenizer.encode("\n", add_special_tokens=False)
+    if len(newline_ids) != 1:
+        raise ValueError(f"Expected single token for newline, got {newline_ids}")
+    return int(wait_ids[0]), int(newline_ids[0])
+
+
+def resolve_dpo_decision_ids(tokenizer: TokenizerLike) -> tuple[int, int, int, int]:
+    """Return pairwise-distinct ``(wait_id, newline_id, say_start_id, call_open_id)``."""
+    wait_id, newline_id = resolve_stream_special_ids(tokenizer)
+    say_ids = tokenizer.encode("<say> Hello", add_special_tokens=False)
+    say_ids_alt = tokenizer.encode("<say> 42", add_special_tokens=False)
+    call_ids = tokenizer.encode(CALL_OPEN, add_special_tokens=False)
+    if not say_ids or say_ids[0] != say_ids_alt[0]:
+        raise ValueError(f"Unstable <say> opening token id: {say_ids[:3]} vs {say_ids_alt[:3]}")
+    if len(call_ids) != 1:
+        raise ValueError(f"Expected single token for {CALL_OPEN}, got {call_ids}")
+    say_start_id = int(say_ids[0])
+    call_open_id = int(call_ids[0])
+    if len({wait_id, newline_id, say_start_id, call_open_id}) != 4:
+        raise ValueError(
+            "Decision token ids must be distinct: "
+            f"wait={wait_id}, newline={newline_id}, say={say_start_id}, call={call_open_id}"
+        )
+    return wait_id, newline_id, say_start_id, call_open_id
+
+
+def adapt_system_prompt_for_stream(system_prompt: str) -> str:
+    """Substitute legacy ``<wait>`` mentions with the single-token ``.`` wait marker."""
+    return re.sub(r"<wait>", STREAM_WAIT_TOKEN, system_prompt)
+
+
+def _read_tick_wav(path: str | Path) -> list[float]:
+    with wave.open(str(path), "rb") as wf:
+        if (wf.getnchannels(), wf.getsampwidth(), wf.getframerate()) != (1, 2, SAMPLE_RATE):
+            raise ValueError(
+                f"Expected mono 16-bit {SAMPLE_RATE} Hz PCM at {path}: "
+                f"ch={wf.getnchannels()} sw={wf.getsampwidth()} sr={wf.getframerate()}"
+            )
+        raw = wf.readframes(wf.getnframes())
+    samples = array.array("h")
+    samples.frombytes(raw)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if len(samples) < SAMPLES_PER_TICK:
+        samples.extend([0] * (SAMPLES_PER_TICK - len(samples)))
+    elif len(samples) > SAMPLES_PER_TICK:
+        samples = samples[:SAMPLES_PER_TICK]
+    return [value / 32768.0 for value in samples]
+
+
+def iter_stream_audio(record: Mapping[str, Any]) -> Iterator[list[float]]:
+    """Yield 200 ms float32 PCM chunks; only the final continuous chunk is zero-padded."""
+    if record.get("tick_paths"):
+        for path in record["tick_paths"]:
+            yield _read_tick_wav(path)
+        return
+    path = record["wav_path"]
+    with wave.open(str(path), "rb") as wf:
+        if (wf.getnchannels(), wf.getsampwidth(), wf.getframerate()) != (1, 2, SAMPLE_RATE):
+            raise ValueError(f"Expected mono 16-bit {SAMPLE_RATE} Hz PCM at {path}")
+        if wf.getnframes() != record["n_frames"]:
+            raise ValueError(f"WAV frame count disagrees with metadata at {path}")
+        for start in range(0, wf.getnframes(), SAMPLES_PER_TICK):
+            remaining = min(SAMPLES_PER_TICK, wf.getnframes() - start)
+            samples = array.array("h")
+            samples.frombytes(wf.readframes(remaining))
+            if len(samples) != remaining:
+                raise ValueError(f"Truncated WAV at {path}")
+            if sys.byteorder != "little":
+                samples.byteswap()
+            yield [value / 32768.0 for value in samples] + [0.0] * (SAMPLES_PER_TICK - remaining)
+
+
+def stream_tick_count(record: Mapping[str, Any]) -> int:
+    """Number of 200 ms audio ticks represented by ``record``."""
+    if record.get("tick_paths"):
+        return len(record["tick_paths"])
+    return math.ceil(record.get("n_frames", 0) / SAMPLES_PER_TICK)
+
+
+def stream_event_tick(record: Mapping[str, Any], time_s: float, tick_ms: int = TICK_MS) -> int:
+    """First 0-based tick index whose end is at or after ``time_s``."""
+    if record.get("tick_paths"):
+        idx = int(math.floor(time_s * 1000.0 / tick_ms + 1e-9))
+    else:
+        idx = math.ceil(time_s * 1000 / tick_ms - 1e-9) - 1
+    return min(max(0, idx), stream_tick_count(record) - 1)
+
+
+def _stream_bg_by_tick(record: Mapping[str, Any], tick_ms: int = TICK_MS) -> dict[int, list[str]]:
+    grouped: dict[int, list[str]] = {}
+    for bg in record.get("bg_injections", []):
+        tick_idx = stream_event_tick(record, float(bg["t"]), tick_ms)
+        grouped.setdefault(tick_idx, []).append(str(bg["text"]).strip())
+    return grouped
+
+
+def build_stream_prefix_ids(
+    processor: Any, system_prompt: str, *, native: bool = False, single_tool: bool = False
+) -> list[int]:
+    """Build the Gemma 4 prefix token ids up to and including the single ``<|audio>`` opener."""
+    adapted = adapt_system_prompt_for_stream(system_prompt)
+    if single_tool:
+        adapted += "\n" + "".join(SINGLE_TOOL_DECLARATIONS)
+    elif native:
+        adapted += "\n" + "".join(TOOL_DECLARATIONS)
+    messages = [
+        {"role": "system", "content": [{"type": "text", "text": adapted}]},
+        {"role": "user", "content": [{"type": "audio"}]},
+    ]
+    prompt_text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+    if "<|audio>" in prompt_text:
+        prefix_text = prompt_text[: prompt_text.find("<|audio>") + len("<|audio>")]
+        ids = processor.tokenizer.encode(prefix_text, add_special_tokens=False)
+    elif "<|audio|>" in prompt_text:
+        prefix_text = prompt_text[: prompt_text.find("<|audio|>")]
+        ids = processor.tokenizer.encode(prefix_text, add_special_tokens=False)
+        ids.append(AUDIO_BOS_TOKEN_ID)
+    else:
+        raise ValueError(f"Expected '<|audio>' or '<|audio|>' in Gemma 4 chat template, got: {prompt_text!r}")
+    if not ids or ids[-1] != AUDIO_BOS_TOKEN_ID:
+        if AUDIO_BOS_TOKEN_ID in ids:
+            ids = ids[: ids.index(AUDIO_BOS_TOKEN_ID) + 1]
+        else:
+            ids.append(AUDIO_BOS_TOKEN_ID)
+    return ids
+
+
+def build_text_replay_sequence(
+    record: Mapping[str, Any], processor: Any, *, action_weight: float
+) -> dict[str, Any]:
+    """Compile a text-only replay row sharing the stream system prompt and tool declaration."""
+    decls = SINGLE_TOOL_DECLARATIONS if record.get("stream_format") == SINGLE_TOOL_STREAM_FORMAT else TOOL_DECLARATIONS
+    adapted = adapt_system_prompt_for_stream(record["system_prompt"]) + "\n" + "".join(decls)
+    prompt = processor.apply_chat_template(
+        [
+            {"role": "system", "content": [{"type": "text", "text": adapted}]},
+            {"role": "user", "content": [{"type": "text", "text": record["full_text"]}]},
+        ],
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    prefix = processor.tokenizer.encode(prompt, add_special_tokens=False)
+    answer = processor.tokenizer.encode("<say> " + record["answer"] + "<turn|>", add_special_tokens=False)
+    total_len = len(prefix) + len(answer)
+    return {
+        "input_ids": prefix + answer,
+        "labels": [LABEL_IGNORE_INDEX] * len(prefix) + answer,
+        "loss_weights": [0.0] * len(prefix) + [action_weight] * len(answer),
+        "mm_token_type_ids": [0] * total_len,
+        "tick_positions": [],
+        "n_audio_tokens": 0,
+    }
+
+
+def build_stream_sequence(
+    record: Mapping[str, Any],
+    tokenizer: TokenizerLike,
+    prefix_ids: Sequence[int],
+    wait_token_id: int,
+    newline_token_id: int,
+    *,
+    audio_token_id: int = AUDIO_TOKEN_ID,
+    audio_tokens_per_tick: int = AUDIO_TOKENS_PER_TICK,
+    wait_weight: float = 0.30,
+    action_weight: float = 1.0,
+    tick_ms: int = TICK_MS,
+) -> dict[str, Any]:
+    """Compile one audio clip record into stripped-wrapper continuous stream token arrays."""
+    n_ticks = stream_tick_count(record)
+    if n_ticks <= 0:
+        raise ValueError(f"Clip {record.get('clip_id')} has no audio ticks.")
+
+    stream_fmt = record.get("stream_format")
+    is_native_fmt = stream_fmt in (NATIVE_STREAM_FORMAT, SINGLE_TOOL_STREAM_FORMAT)
+    action_by_tick: dict[int, str] = {}
+    for event in record.get("events", []):
+        tick_idx = stream_event_tick(record, float(event["t"]), tick_ms)
+        if tick_idx in action_by_tick and not record.get("tick_paths"):
+            raise ValueError(f"Clip {record['clip_id']} has multiple actions on tick {tick_idx}.")
+        action = str(event["action"]).strip()
+        if is_native_fmt and action.startswith("<delegate>"):
+            raise ValueError(f"Legacy tool call in native stream {record['clip_id']}.")
+        if stream_fmt == SINGLE_TOOL_STREAM_FORMAT and "call:cancel" in action:
+            raise ValueError(f"Forbidden call:cancel in single-tool stream {record['clip_id']}.")
+        action_by_tick[tick_idx] = action
+
+    bg_by_tick = _stream_bg_by_tick(record, tick_ms)
+    if is_native_fmt and any(
+        not (line.startswith(RESPONSE_OPEN) and line.endswith(RESPONSE_CLOSE))
+        for lines in bg_by_tick.values()
+        for line in lines
+    ):
+        raise ValueError(f"Legacy background result in native stream {record['clip_id']}.")
+
+    input_ids: list[int] = list(prefix_ids)
+    labels: list[int] = [LABEL_IGNORE_INDEX] * len(prefix_ids)
+    loss_weights: list[float] = [0.0] * len(prefix_ids)
+    mm_token_type_ids: list[int] = [0] * len(prefix_ids)
+    tick_positions: list[int] = []
+
+    n_audio_tokens = 0
+    for tick_idx in range(n_ticks):
+        input_ids.extend([audio_token_id] * audio_tokens_per_tick)
+        labels.extend([LABEL_IGNORE_INDEX] * audio_tokens_per_tick)
+        loss_weights.extend([0.0] * audio_tokens_per_tick)
+        mm_token_type_ids.extend([3] * audio_tokens_per_tick)
+        n_audio_tokens += audio_tokens_per_tick
+
+        if tick_idx in bg_by_tick:
+            bg_text = "\n" + "\n".join(bg_by_tick[tick_idx]) + "\n"
+            bg_ids = tokenizer.encode(bg_text, add_special_tokens=False)
+            input_ids.extend(bg_ids)
+            labels.extend([LABEL_IGNORE_INDEX] * len(bg_ids))
+            loss_weights.extend([0.0] * len(bg_ids))
+            mm_token_type_ids.extend([0] * len(bg_ids))
+
+        tick_positions.append(len(input_ids))
+        action_text = action_by_tick.get(tick_idx)
+        if not action_text or action_text == "<wait>":
+            input_ids.append(wait_token_id)
+            labels.append(wait_token_id)
+            loss_weights.append(wait_weight)
+            mm_token_type_ids.append(0)
+        else:
+            action_ids = tokenizer.encode(action_text, add_special_tokens=False) + [newline_token_id]
+            input_ids.extend(action_ids)
+            labels.extend(action_ids)
+            loss_weights.extend([action_weight] * len(action_ids))
+            mm_token_type_ids.extend([0] * len(action_ids))
+
+    return {
+        "input_ids": input_ids,
+        "labels": labels,
+        "loss_weights": loss_weights,
+        "mm_token_type_ids": mm_token_type_ids,
+        "tick_positions": tick_positions,
+        "n_audio_tokens": n_audio_tokens,
+    }
+
+
+def select_stratified_dpo_records(
+    records: Sequence[dict[str, Any]],
+    *,
+    quotas: Mapping[str, int] | None = None,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Deterministically sample a stratified calibration subset across stream slices."""
+    target = dict(DEFAULT_DPO_QUOTAS if quotas is None else quotas)
+    rng = random.Random(seed)
+    by_slice: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        by_slice[str(record["slice"])].append(record)
+
+    selected: list[dict[str, Any]] = []
+    for slice_name, quota in target.items():
+        pool = list(by_slice.get(slice_name, []))
+        if len(pool) < quota:
+            raise ValueError(f"Slice {slice_name!r} has only {len(pool)} rows; need {quota}.")
+        if slice_name == "hard_neg":
+            real_pool = [
+                row
+                for row in pool
+                if any(src in str(row.get("source", "")) for src in _REAL_SPEECH_SOURCES)
+            ]
+            real_ids = {id(row) for row in real_pool}
+            synth_pool = [row for row in pool if id(row) not in real_ids]
+            rng.shuffle(real_pool)
+            rng.shuffle(synth_pool)
+            n_real = min(len(real_pool), int(round(quota * 0.8)))
+            n_synth = quota - n_real
+            chosen = real_pool[:n_real] + synth_pool[:n_synth]
+            if len(chosen) < quota:
+                chosen.extend(real_pool[n_real : n_real + (quota - len(chosen))])
+        elif slice_name == "timespeak":
+            by_delay: dict[float, list[dict[str, Any]]] = defaultdict(list)
+            for row in pool:
+                by_delay[float(row.get("delay_s", 0.0))].append(row)
+            for bucket in by_delay.values():
+                rng.shuffle(bucket)
+            chosen = []
+            delay_keys = sorted(by_delay)
+            cursor = 0
+            while len(chosen) < quota:
+                bucket = by_delay[delay_keys[cursor % len(delay_keys)]]
+                if bucket:
+                    chosen.append(bucket.pop())
+                cursor += 1
+        else:
+            rng.shuffle(pool)
+            chosen = pool[:quota]
+        selected.extend(chosen)
+
+    rng.shuffle(selected)
+    return selected
+
+
+def build_static_tick_preferences(
+    record: Mapping[str, Any],
+    tick_positions: Sequence[int],
+    *,
+    wait_id: int,
+    say_start_id: int,
+    call_open_id: int,
+    timespeak_pre_ticks: int = 6,
+) -> tuple[list[TickPreference], list[int]]:
+    """Build deterministic tick preferences and candidate wait-tick indices for online ref mining."""
+    slice_name = str(record.get("slice", ""))
+    sub_slice = str(record.get("sub_slice", ""))
+    action_ticks: dict[int, str] = {}
+    for event in record.get("events", []):
+        tick_idx = stream_event_tick(record, float(event["t"]))
+        action_ticks[tick_idx] = str(event["action"]).strip()
+
+    static_prefs: list[TickPreference] = []
+    covered_wait_ticks: set[int] = set()
+
+    for tick_idx, action in sorted(action_ticks.items()):
+        logit_idx = tick_positions[tick_idx] - 1
+        if action.startswith(CALL_OPEN):
+            static_prefs.append(TickPreference(logit_idx, call_open_id, wait_id, 2.0, "positive_trigger"))
+        elif action.startswith("<say>"):
+            static_prefs.append(TickPreference(logit_idx, say_start_id, wait_id, 2.0, "positive_trigger"))
+            if slice_name == "delegate_bg" and sub_slice == "direct_control":
+                static_prefs.append(TickPreference(logit_idx, say_start_id, call_open_id, 1.0, "direct_no_delegate"))
+
+    if slice_name == "timespeak" and len(action_ticks) == 1:
+        (target_tick,) = action_ticks.keys()
+        words = record.get("words") or []
+        if words:
+            speech_end_tick = stream_event_tick(record, float(words[-1]["end"]))
+        elif record.get("speech_end_s") is not None:
+            speech_end_tick = stream_event_tick(record, float(record["speech_end_s"]))
+        else:
+            speech_end_tick = max(0, target_tick - timespeak_pre_ticks)
+        start_tick = max(speech_end_tick, target_tick - timespeak_pre_ticks)
+        for tick_idx in range(start_tick, target_tick):
+            weight = 1.2 if (target_tick - tick_idx) <= 4 else 0.6
+            static_prefs.append(
+                TickPreference(tick_positions[tick_idx] - 1, wait_id, say_start_id, weight, "timespeak_early")
+            )
+            covered_wait_ticks.add(tick_idx)
+
+    mine_wait_ticks = [
+        tick_idx
+        for tick_idx in range(len(tick_positions))
+        if tick_idx not in action_ticks and tick_idx not in covered_wait_ticks
+    ]
+    return static_prefs, mine_wait_ticks
+
+
+def mine_hard_wait_preferences(
+    slice_name: str,
+    mine_wait_ticks: Sequence[int],
+    tick_positions: Sequence[int],
+    ref_wait_logits: Sequence[float],
+    ref_say_logits: Sequence[float],
+    ref_call_logits: Sequence[float],
+    *,
+    wait_id: int,
+    say_start_id: int,
+    call_open_id: int,
+) -> list[TickPreference]:
+    """Select the top-K wait ticks where the reference policy is most tempted to false-trigger."""
+    if not mine_wait_ticks:
+        return []
+    k_limit = _DPO_MINE_TOP_K.get(slice_name, 2)
+    scored: list[tuple[float, int, int]] = []
+    for tick_idx in mine_wait_ticks:
+        logit_idx = tick_positions[tick_idx] - 1
+        wait_logit = ref_wait_logits[logit_idx]
+        say_logit = ref_say_logits[logit_idx]
+        call_logit = ref_call_logits[logit_idx]
+        if say_logit >= call_logit:
+            scored.append((say_logit - wait_logit, logit_idx, say_start_id))
+        else:
+            scored.append((call_logit - wait_logit, logit_idx, call_open_id))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [
+        TickPreference(logit_idx, wait_id, rejected_id, 1.5 if margin > 0.0 else 0.8, "hard_neg_mine")
+        for margin, logit_idx, rejected_id in scored[:k_limit]
+    ]
+
+
+def compute_audio_stream_weighted_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    wait_id: int,
+    wait_weight: float,
+    action_weight: float,
+) -> torch.Tensor:
+    """Chunked fp32 weighted causal-LM loss weighting wait-tick ``.`` tokens differently from actions.
+
+    A wait-tick ``.`` is uniquely identified from ``labels`` alone because it immediately follows a masked
+    audio or background token (``labels[:, :-1] == LABEL_IGNORE_INDEX``), whereas a sentence-ending ``.``
+    inside ``<say>`` follows a supervised token.
+    """
+    logps, valid = token_logprobs(logits, labels)
+    shift_labels = labels[:, 1:]
+    prev_labels = labels[:, :-1]
+    is_wait = valid & (shift_labels == wait_id) & (prev_labels == LABEL_IGNORE_INDEX)
+    weights = torch.where(
+        is_wait,
+        logps.new_tensor(wait_weight, dtype=torch.float32),
+        logps.new_tensor(action_weight, dtype=torch.float32),
+    ) * valid.to(dtype=torch.float32)
+    return (-logps * weights).sum() / weights.sum().clamp_min(1e-6)
+
+
+def build_audio_stream_loss_fn(
+    *,
+    wait_id: int,
+    wait_weight: float,
+    action_weight: float,
+) -> Callable[..., torch.Tensor]:
+    """Build a ``compute_loss_func`` callback compatible with unmodified :class:`DistributedSFTTrainer`."""
+
+    def _compute_loss(outputs: Any, labels: torch.Tensor, num_items_in_batch: Any = None) -> torch.Tensor:
+        del num_items_in_batch
+        logits = outputs.logits if hasattr(outputs, "logits") else outputs["logits"]
+        return compute_audio_stream_weighted_loss(
+            logits,
+            labels,
+            wait_id=wait_id,
+            wait_weight=wait_weight,
+            action_weight=action_weight,
+        )
+
+    return _compute_loss
+
+
+def compute_tick_dpo_loss(
+    policy_logits: torch.Tensor,
+    ref_logits: torch.Tensor,
+    prefs: Sequence[TickPreference],
+    *,
+    beta: float,
+) -> tuple[torch.Tensor, float, float]:
+    """Exact 1-token tick-boundary DPO loss, mean log-odds margin, and preference accuracy."""
+    if not prefs:
+        return policy_logits.new_zeros((), dtype=torch.float32), float("nan"), float("nan")
+    device = policy_logits.device
+    logit_idx = torch.tensor([pref.logit_idx for pref in prefs], dtype=torch.long, device=device)
+    chosen = torch.tensor([pref.chosen_id for pref in prefs], dtype=torch.long, device=device)
+    rejected = torch.tensor([pref.rejected_id for pref in prefs], dtype=torch.long, device=device)
+    weights = torch.tensor([pref.weight for pref in prefs], dtype=torch.float32, device=device)
+
+    delta_pol = policy_logits[0, logit_idx, chosen].float() - policy_logits[0, logit_idx, rejected].float()
+    delta_ref = ref_logits[0, logit_idx, chosen].float() - ref_logits[0, logit_idx, rejected].float()
+    per_pair = -F.logsigmoid(beta * (delta_pol - delta_ref))
+    loss = (per_pair * weights).sum() / weights.sum().clamp_min(1e-6)
+    with torch.no_grad():
+        mean_margin = float((delta_pol - delta_ref).mean().item())
+        pref_acc = float((delta_pol > 0.0).float().mean().item())
+    return loss, mean_margin, pref_acc

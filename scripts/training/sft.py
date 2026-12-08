@@ -12,6 +12,12 @@ from halo.config_validation import reject_non_default_args
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.configs.sft import TREE_PACKING_FIELDS, SFTScriptArguments
+from halo.data.audio_stream import (
+    AudioStreamDataset,
+    build_audio_stream_loss_fn,
+    load_audio_stream_records,
+)
+from halo.data.collators.audio_stream import AudioStreamDataCollator
 from halo.data.collators.collator_rules import (
     evaluation_batch_size,
     has_dense_kernel_row_refusal,
@@ -291,6 +297,21 @@ def _prepare_vlm_data(
     return ds["train"], ds["test"], None, collator
 
 
+def _reject_unsupported_audio_stream_options(args, sft_config, dist_args) -> None:
+    """Refuse options incompatible with continuous 200 ms audio-stream SFT before loading the model."""
+    requirements = {
+        "packing off (audio stream rows cannot be packed)": not sft_config.packing,
+        "padding_free off (audio stream rows use padded batches)": not sft_config.padding_free,
+        "use_liger_kernel off (weighted stream loss reads logits)": not sft_config.use_liger_kernel,
+        "context_parallel_size: 1 (audio frames do not slice across CP ranks)": dist_args.context_parallel_size == 1,
+        "pipeline_parallel_size: 1 (audio stream runs on a single stage)": dist_args.pipeline_parallel_size == 1,
+        "text_only_model off (audio stream needs the multimodal audio tower)": not args.text_only_model,
+    }
+    unmet = [requirement for requirement, met in requirements.items() if not met]
+    if unmet:
+        raise ValueError("audio_stream_mode needs: " + "; ".join(unmet) + ".")
+
+
 def main():
     args, sft_config, model_config, dist_args = parse_script_args(
         SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments
@@ -298,6 +319,9 @@ def main():
 
     reject_unsupported_sft_data_options(sft_config, dist_args)
     token_run = args.token_sources is not None
+    audio_stream_run = args.audio_stream_mode
+    if audio_stream_run:
+        _reject_unsupported_audio_stream_options(args, sft_config, dist_args)
     if token_run:
         reject_unsupported_token_source_options(args, sft_config, dist_args)
     if args.tree_packing:
@@ -384,6 +408,10 @@ def main():
             args, sft_config, parallelism_config, resume_checkpoint=context.resume_checkpoint
         )
         ds, is_preprocessed, dataset_presharded = None, False, False
+    elif audio_stream_run:
+        reject_resume_from_a_token_run(context.resume_checkpoint)
+        audio_records = load_audio_stream_records(args.dataset)
+        ds, is_preprocessed, dataset_presharded = None, False, False
     else:
         reject_resume_from_a_token_run(context.resume_checkpoint)
         (ds, is_preprocessed), dataset_presharded = load_script_datasets(
@@ -399,8 +427,8 @@ def main():
 
     # Before the model load, which needs the checkpoint's processor only for an image run: a multimodal checkpoint
     # carrying text-only rows is a text run, its model class unchanged.
-    if token_run:
-        # Token windows are text: a multimodal checkpoint trains them through its own class, as it does text rows.
+    if token_run or audio_stream_run:
+        # Token windows are text; audio_stream_mode loads the multimodal processor without image-only VLM hooks.
         is_vlm = False
     else:
         is_vlm = resolve_vlm_run(
@@ -431,7 +459,7 @@ def main():
         sft_config,
         model_config,
         args,
-        vlm_run=is_vlm,
+        vlm_run=is_vlm or audio_stream_run,
         attn_default=attn_default,
         init_from_scratch=dist_args.init_from_scratch,
         mtp_head=args.mtp_head_request,
@@ -452,6 +480,7 @@ def main():
             model, dtype=resolve_training_dtype(sft_config), full_form=args.tree_full_attention
         )
 
+    compute_loss_func = None
     if token_run:
         verify_token_sources_fit_model(
             token_mix, token_eval, model.config.get_text_config().vocab_size, tokenizer.name_or_path
@@ -466,6 +495,18 @@ def main():
             model.generation_config,
             packs_rows=True,
             masks_completions=False,
+        )
+    elif audio_stream_run:
+        train_dataset, eval_dataset, generate_dataset = AudioStreamDataset(audio_records), None, None
+        collator = AudioStreamDataCollator(
+            processing_class,
+            records=train_dataset.records,
+            max_length=sft_config.max_length,
+        )
+        compute_loss_func = build_audio_stream_loss_fn(
+            wait_id=collator.wait_id,
+            wait_weight=args.audio_stream_wait_weight,
+            action_weight=args.audio_stream_action_weight,
         )
     elif is_vlm:
         train_dataset, eval_dataset, generate_dataset, collator = _prepare_vlm_data(
@@ -531,10 +572,16 @@ def main():
         processing_class=processing_class,
         peft_config=peft_config,
         data_collator=collator,
+        compute_loss_func=compute_loss_func,
         callbacks=callbacks,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
-    run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
+    if audio_stream_run:
+        # compute_loss_func returns a per-microbatch weighted mean, so keep HF's /grad_accum division active.
+        trainer.model_accepts_loss_kwargs = False
+        trainer.loss_is_scaled_for_ga = False
+    modality = "audio_stream" if audio_stream_run else ("vlm" if is_vlm else "text")
+    run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {modality}"])
 
 
 if __name__ == "__main__":

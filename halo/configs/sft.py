@@ -307,6 +307,9 @@ _TOKEN_RUN_INERT_FIELDS = (
     "test_size",
     "train_on_last_assistant_only",
     "generate_eval_examples",
+    "audio_stream_mode",
+    "audio_stream_wait_weight",
+    "audio_stream_action_weight",
     *TEMPLATE_COLUMN_KNOBS,
     *(f.name for f in fields(ConversationRenderArguments) if f.name != "train_on_completions_only"),
     *(f.name for f in fields(VisionTrainingArguments)),
@@ -315,7 +318,43 @@ _TOKEN_RUN_INERT_FIELDS = (
 
 
 @dataclass
+class AudioStreamArguments(ValidatedConfig):
+    """Continuous 200 ms raw-audio stream SFT options."""
+
+    audio_stream_mode: bool = field(
+        default=False,
+        metadata={"help": "Compile JSONL audio-stream and text-replay rows with AudioStreamDataCollator."},
+    )
+    audio_stream_wait_weight: float = field(
+        default=0.30,
+        metadata={"help": "Per-token cross-entropy weight on '.' wait ticks when audio_stream_mode is on."},
+    )
+    audio_stream_action_weight: float = field(
+        default=1.0,
+        metadata={"help": "Per-token cross-entropy weight on action and text-replay tokens when audio_stream_mode is on."},
+    )
+
+    def _validate_fields(self) -> None:
+        super()._validate_fields()
+        owner = type(self).__name__
+        require_finite(
+            owner,
+            gt=0,
+            audio_stream_wait_weight=self.audio_stream_wait_weight,
+            audio_stream_action_weight=self.audio_stream_action_weight,
+        )
+        if not self.audio_stream_mode:
+            reject_non_default_args(
+                "Halo SFT with audio_stream_mode off",
+                self,
+                "audio_stream_wait_weight",
+                "audio_stream_action_weight",
+            )
+
+
+@dataclass
 class SFTScriptArguments(
+    AudioStreamArguments,
     TokenSourceArguments,
     MtpArguments,
     _TreePackingArguments,
@@ -339,6 +378,16 @@ class SFTScriptArguments(
 
     def _validate_fields(self) -> None:
         super()._validate_fields()
+        if self.audio_stream_mode:
+            reject_non_default_args(
+                "Halo SFT with audio_stream_mode on",
+                self,
+                "tree_packing",
+                "mtp_loss_weight",
+                "images_field",
+                "generate_eval_examples",
+                "token_sources",
+            )
         if self.token_sources is None:
             return
         if self.train_on_completions_only:
