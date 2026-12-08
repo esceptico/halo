@@ -3,6 +3,8 @@
 # ruff: noqa: PLC0415, T201
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import subprocess
 import time
@@ -11,8 +13,9 @@ from typing import Any
 
 import modal
 
-from competition.audio_sft.modal_stream_v3 import data_volume, halo_image, hf_volume
-from competition.audio_sft.modal_stream_v6 import SPACE_ID, _secrets
+from competition.audio_sft.modal_stream_v3 import MODEL_ID, data_volume, halo_image, hf_volume
+from competition.audio_sft.modal_stream_v6 import OUT, SPACE_ID, _metadata, _prepare, _secrets
+from competition.audio_sft.stream_compiler import GEMMA4_REVISION
 
 SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-sft.yaml"
 DPO_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-dpo.yaml"
@@ -159,11 +162,171 @@ def train_dpo(
     return {"stage": "dpo", "output_dir": output_dir, "wall_s": round(time.time() - t0, 1)}
 
 
+def _resolve_adapter_dir(raw_path: str) -> str:
+    root = Path(raw_path)
+    if (root / "adapter_config.json").is_file():
+        return str(root)
+    candidates = sorted(
+        (p for p in root.glob("checkpoint-*") if (p / "adapter_config.json").is_file()),
+        key=lambda p: int(p.name.split("-", 1)[1]) if p.name.split("-", 1)[1].isdigit() else -1,
+    )
+    if not candidates:
+        raise FileNotFoundError(f"No adapter_config.json found in {root} or its checkpoint-* subdirs")
+    return str(candidates[-1])
+
+
+def _load_merged_model(adapter_paths: list[str]):
+    import torch
+    from peft import PeftModel
+    from transformers import AutoModelForImageTextToText, AutoProcessor
+
+    processor = AutoProcessor.from_pretrained(MODEL_ID, revision=GEMMA4_REVISION)
+    model = AutoModelForImageTextToText.from_pretrained(
+        MODEL_ID,
+        revision=GEMMA4_REVISION,
+        dtype=torch.bfloat16,
+        device_map="cuda:0",
+        attn_implementation="sdpa",
+    )
+    for raw in adapter_paths:
+        resolved = _resolve_adapter_dir(raw)
+        print(f"Merging adapter: {resolved}", flush=True)
+        model = PeftModel.from_pretrained(model, resolved).merge_and_unload()
+    model.eval()
+    return model, processor
+
+
+@app.function(
+    image=halo_image,
+    gpu="H100",
+    memory=65536,
+    volumes={"/mnt/hf": hf_volume, "/mnt/data": data_volume},
+    secrets=[hf_secret],
+    timeout=7200,
+)
+def eval_stream(split: str, tag: str, adapter_paths: list[str]) -> dict[str, Any]:
+    """Run incremental KV-cache streaming eval (`eval_v1` or `eval_v3`) on merged native Halo adapters."""
+    from competition.audio_sft import eval_metrics, eval_metrics_v2
+    from competition.audio_sft.modal_stream_v3 import _rollout_clip_kv_stream, _verify_kv_cache_equivalence
+    from competition.audio_sft.stream_compiler import (
+        build_stream_prefix_ids,
+        resolve_stream_special_ids,
+        verify_native_tool_tokenizer,
+    )
+    from competition.audio_sft.stream_eval_v6 import eval_v3_v6_input, frozen_v6_input, project_v6_reference
+
+    _prepare()
+    if split not in ("eval_v1", "eval_v3"):
+        raise ValueError(f"Not an eval split: {split}")
+    path, originals = _metadata(split)
+    frozen = split == "eval_v1"
+    records = [frozen_v6_input(r) for r in originals] if frozen else [eval_v3_v6_input(r) for r in originals]
+    model, processor = _load_merged_model(adapter_paths)
+    token_ids = verify_native_tool_tokenizer(processor.tokenizer)
+    wait_id, nl_id = resolve_stream_special_ids(processor.tokenizer)
+    raw_eos = model.generation_config.eos_token_id or processor.tokenizer.eos_token_id
+    eos_ids = set(raw_eos) if isinstance(raw_eos, (list, tuple, set)) else {int(raw_eos)}
+    kv_diff = _verify_kv_cache_equivalence(model, processor, records[0], wait_id, native=True, single_tool=True)
+
+    prefix_cache: dict[str, list[int]] = {}
+    preds = {}
+    run_tag = f"{tag}_{split}"
+    start = time.monotonic()
+    for i, rec in enumerate(records, start=1):
+        prompt = rec["system_prompt"]
+        if prompt not in prefix_cache:
+            prefix_cache[prompt] = build_stream_prefix_ids(processor, prompt, native=True, single_tool=True)
+        preds[rec["clip_id"]] = _rollout_clip_kv_stream(
+            model,
+            processor,
+            rec,
+            prefix_cache[prompt],
+            wait_id,
+            nl_id,
+            eos_ids,
+            native=True,
+            single_tool=True,
+        )
+        if i % 10 == 0 or i == len(records):
+            print(f"[{run_tag}] {i}/{len(records)} clips ({time.monotonic() - start:.1f}s)", flush=True)
+
+    scorer = eval_metrics if frozen else eval_metrics_v2
+    refs = originals if frozen else [project_v6_reference(r) for r in originals]
+    scored = scorer.score_predictions(refs, preds)
+    if not frozen:
+        cancellations = scored["by_subtype"]["cancel"]
+        scored["summary"].update(cancel_pass_rate=cancellations["pass_rate"], cancel_count=cancellations["n_clips"])
+    scored["summary"].update(
+        tag=run_tag,
+        eval_only_s=round(time.monotonic() - start, 1),
+        kv_cache_max_abs_diff=kv_diff,
+        modal_function_call_id=modal.current_function_call_id(),
+        metadata_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        tokenizer_revision=GEMMA4_REVISION,
+        native_token_ids=token_ids,
+        single_tool_only=True,
+        adapter_paths=adapter_paths,
+    )
+    (OUT / f"{run_tag}_summary.json").write_text(json.dumps(scored, indent=2, allow_nan=False))
+    with (OUT / f"{run_tag}_preds.jsonl").open("w") as f:
+        for cid, values in preds.items():
+            f.write(json.dumps({"clip_id": cid, "preds": values}, ensure_ascii=False) + "\n")
+    data_volume.commit()
+    return scored["summary"]
+
+
+@app.function(
+    image=halo_image,
+    gpu="H100",
+    memory=65536,
+    volumes={"/mnt/hf": hf_volume, "/mnt/data": data_volume},
+    secrets=[hf_secret],
+    timeout=1800,
+)
+def eval_general(tag: str, adapter_paths: list[str]) -> dict[str, Any]:
+    """Run the 16-item general-capabilities regression probe on base (empty adapter_paths) or merged adapters."""
+    import torch
+
+    from competition.audio_sft.general_check import build_general_probe_items, score_general_responses
+
+    _prepare()
+    model, processor = _load_merged_model(adapter_paths)
+    tokenizer = processor.tokenizer
+    responses: dict[str, str] = {}
+    t0 = time.monotonic()
+
+    for item in build_general_probe_items():
+        prompt = processor.apply_chat_template(item.messages, tokenize=False, add_generation_prompt=True)
+        inputs = tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to("cuda:0")
+        with torch.no_grad():
+            out_ids = model.generate(
+                **inputs,
+                max_new_tokens=160,
+                do_sample=False,
+            )
+        gen_ids = out_ids[0, inputs["input_ids"].shape[1] :]
+        reply = tokenizer.decode(gen_ids, skip_special_tokens=False)
+        reply = reply.split("<turn|>")[0].split("<eos>")[0].strip()
+        responses[item.item_id] = reply
+        print(f"[general:{tag}] {item.item_id} ({item.domain}): {reply!r}", flush=True)
+
+    scored = score_general_responses(responses)
+    scored["summary"]["tag"] = tag
+    scored["summary"]["adapter_paths"] = adapter_paths
+    scored["summary"]["wall_s"] = round(time.monotonic() - t0, 1)
+    (OUT / f"{tag}_general_check.json").write_text(json.dumps(scored, indent=2), encoding="utf-8")
+    data_volume.commit()
+    return scored["summary"]
+
+
 @app.local_entrypoint()
 def main(
     action: str = "verify",
     output_dir: str = "",
     base_adapter_path: str = "",
+    adapters: str = "",
+    split: str = "eval_v1",
+    tag: str = "halo_native",
     max_steps: int = -1,
     report_to: str = "none",
     overwrite_output_dir: bool = False,
@@ -190,5 +353,11 @@ def main(
         if base_adapter_path:
             kwargs["base_adapter_path"] = base_adapter_path
         print(train_dpo.remote(**kwargs), flush=True)
+    elif action == "eval_stream":
+        adapter_list = [p.strip() for p in adapters.split(",") if p.strip()]
+        print(eval_stream.remote(split=split, tag=tag, adapter_paths=adapter_list), flush=True)
+    elif action == "eval_general":
+        adapter_list = [p.strip() for p in adapters.split(",") if p.strip()]
+        print(eval_general.remote(tag=tag, adapter_paths=adapter_list), flush=True)
     else:
         raise ValueError(f"Unknown action: {action!r}")
