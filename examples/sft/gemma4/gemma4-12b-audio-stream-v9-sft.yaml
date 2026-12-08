@@ -4,7 +4,7 @@
 # --- Model ---
 model_name_or_path: google/gemma-4-12B-it
 model_revision: 43c9d014b231474fa7212dbb48a762566c2b255d
-audio_stream_base_adapter_path: /mnt/data/halo_audio_v4/checkpoints/gemma4-12b-audio-v9-warmup
+audio_stream_base_adapter_path: /mnt/data/halo_audio_v4/checkpoints/gemma4-12b-audio-v9b-warmup
 moe_balancing: none
 
 # --- Dataset ---
@@ -16,7 +16,7 @@ audio_stream_wait_weight: 0.30
 audio_stream_action_weight: 1.0
 audio_stream_wait_token: "<unused0>"
 audio_stream_say_token: "<unused1>"
-audio_stream_train_special_tokens: true
+audio_stream_train_special_tokens: false
 
 # --- Attention & kernels ---
 attn_implementation: sdpa
@@ -61,7 +61,7 @@ eval_strategy: "no"
 save_strategy: epoch
 save_total_limit: 1
 save_only_model: true
-output_dir: /mnt/data/halo_audio_v4/checkpoints/gemma4-12b-audio-v9-sft
+output_dir: /mnt/data/halo_audio_v4/checkpoints/gemma4-12b-audio-v9b-sft
 logging_steps: 5
 logging_first_step: true
 report_to: none

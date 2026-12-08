@@ -229,7 +229,7 @@ def train_v9_pipeline(smoke: bool = False) -> dict[str, Any]:
     print(f"Wrote {n_anchors} plain general anchor rows to {PLAIN_ANCHORS_PATH}", flush=True)
     data_volume.commit()
 
-    prefix = "_smoke_v9" if smoke else "gemma4-12b-audio-v9"
+    prefix = "_smoke_v9b" if smoke else "gemma4-12b-audio-v9b"
     warmup_dir = f"/mnt/data/halo_audio_v4/checkpoints/{prefix}-warmup"
     sft_dir = f"/mnt/data/halo_audio_v4/checkpoints/{prefix}-sft"
     dpo_dir = f"/mnt/data/halo_audio_v4/checkpoints/{prefix}-dpo"

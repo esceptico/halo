@@ -513,7 +513,7 @@ def main():
 
     if audio_stream_run and args.audio_stream_warmup_tokens_only:
         special_ids = _resolve_reserved_stream_ids(tokenizer, args)
-        if not args.audio_stream_base_adapter_path:
+        if args.audio_stream_warm_init_tokens and not args.audio_stream_base_adapter_path:
             warm_init_stream_tokens(
                 model,
                 tokenizer,
@@ -527,7 +527,7 @@ def main():
         peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
         if audio_stream_run and args.audio_stream_train_special_tokens:
             special_ids = _resolve_reserved_stream_ids(tokenizer, args)
-            if not args.audio_stream_base_adapter_path:
+            if args.audio_stream_warm_init_tokens and not args.audio_stream_base_adapter_path:
                 warm_init_stream_tokens(
                     model,
                     tokenizer,

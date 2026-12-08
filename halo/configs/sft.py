@@ -349,7 +349,14 @@ class AudioStreamArguments(ValidatedConfig):
     audio_stream_train_special_tokens: bool = field(
         default=False,
         metadata={
-            "help": "Warm-seed and train reserved wait/say token rows via PEFT trainable_token_indices."
+            "help": "Train reserved wait/say token rows via PEFT trainable_token_indices."
+        },
+    )
+    audio_stream_warm_init_tokens: bool = field(
+        default=False,
+        metadata={
+            "help": "Optionally warm-seed reserved wait/say rows from semantic prototypes before warmup. "
+            "Keep false to let the model learn independent representations from native unused rows."
         },
     )
     audio_stream_warmup_tokens_only: bool = field(
@@ -392,6 +399,7 @@ class AudioStreamArguments(ValidatedConfig):
                 "audio_stream_wait_token",
                 "audio_stream_say_token",
                 "audio_stream_train_special_tokens",
+                "audio_stream_warm_init_tokens",
                 "audio_stream_warmup_tokens_only",
                 "audio_stream_base_adapter_path",
             )
