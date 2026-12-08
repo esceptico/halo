@@ -18,7 +18,7 @@ from typing import Any
 
 import modal
 
-from competition.audio_sft.modal_stream_v3 import MODEL_ID, data_volume, halo_image, hf_volume
+from competition.audio_sft.modal_stream_v3 import MODEL_ID, REPO_ROOT, data_volume, hf_volume
 from competition.audio_sft.modal_stream_v6 import _secrets
 from competition.audio_sft.stream_compiler import GEMMA4_REVISION
 
@@ -36,7 +36,40 @@ DEFAULT_SYSTEM_PROMPT = (
     "work, including updates or cancellations in its query. Use current matching tool results, not old updates."
 )
 
-demo_image = halo_image
+demo_image = (
+    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:hopper-1.3.0")
+    .entrypoint([])
+    .pip_install("fastapi", "uvicorn[standard]", "websockets")
+    .env(
+        {
+            "PYTHONPATH": "/workspace",
+            "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "HF_HOME": "/mnt/hf/huggingface",
+            "HF_DATASETS_CACHE": "/tmp/hf_datasets",
+            "TMPDIR": "/tmp/halo_tmp",
+            "TOKENIZERS_PARALLELISM": "false",
+        }
+    )
+    .add_local_dir(
+        REPO_ROOT,
+        remote_path="/workspace",
+        ignore=[
+            ".git",
+            ".git/**",
+            ".env",
+            ".env.*",
+            ".arden-tmp",
+            ".arden-tmp/**",
+            "checkpoints",
+            "checkpoints/**",
+            "**/__pycache__",
+            "**/*.pyc",
+            ".pytest_cache",
+            ".pytest_cache/**",
+        ],
+    )
+)
 app = modal.App("halo-audio-voice-demo")
 hf_secret = _secrets()
 
