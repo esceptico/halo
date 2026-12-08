@@ -2,6 +2,7 @@
 """Tick-boundary audio-stream DPO calibration through Halo's training spine and AudioStreamDPOTrainer."""
 
 import logging
+from pathlib import Path
 
 from peft import PeftModel
 from trl import SFTConfig
@@ -37,6 +38,20 @@ from halo.runtime.ranks import is_global_main_process
 from halo.trainers.preference.audio_stream_dpo import AudioStreamDPOTrainer
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_adapter_dir(raw_path: str) -> str:
+    """Accept an adapter directory directly or a Halo output_dir holding checkpoint-<step> subdirs."""
+    root = Path(raw_path)
+    if (root / "adapter_config.json").is_file():
+        return str(root)
+    candidates = sorted(
+        (p for p in root.glob("checkpoint-*") if (p / "adapter_config.json").is_file()),
+        key=lambda p: int(p.name.split("-", 1)[1]) if p.name.split("-", 1)[1].isdigit() else -1,
+    )
+    if not candidates:
+        raise FileNotFoundError(f"No adapter_config.json found in {root} or its checkpoint-* subdirectories.")
+    return str(candidates[-1])
 
 
 def _reject_unsupported_options(args, sft_config, model_config, dist_args) -> None:
@@ -89,9 +104,10 @@ def main():
     )
     model = policy.model
     if args.base_adapter_path:
+        adapter_dir = _resolve_adapter_dir(args.base_adapter_path)
         if is_global_main_process():
-            logger.info("Merging reference adapter %s into base weights as pi_ref.", args.base_adapter_path)
-        model = PeftModel.from_pretrained(model, args.base_adapter_path).merge_and_unload()
+            logger.info("Merging reference adapter %s into base weights as pi_ref.", adapter_dir)
+        model = PeftModel.from_pretrained(model, adapter_dir).merge_and_unload()
 
     tokenizer = apply_max_length(sft_config, args, model, policy.tokenizer)
     processing_class = install_resolved_tokenizer(policy.processing_class, tokenizer)
