@@ -33,6 +33,8 @@ def has_stream_leakage(text: str) -> bool:
         return True
     if cleaned == "." or cleaned.startswith("<say>") or "<say>" in cleaned:
         return True
+    if "<unused0>" in cleaned or "<unused1>" in cleaned:
+        return True
     return "call:delegate{" in cleaned
 
 

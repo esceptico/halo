@@ -28,6 +28,7 @@ AUDIO_BOS_TOKEN_ID = 256000
 AUDIO_SAMPLES_PER_TOKEN = 640
 AUDIO_TOKENS_PER_TICK = SAMPLES_PER_TICK // AUDIO_SAMPLES_PER_TOKEN
 STREAM_WAIT_TOKEN = "."
+STREAM_SAY_TOKEN = "<say>"
 NATIVE_STREAM_FORMAT = "v3"
 SINGLE_TOOL_STREAM_FORMAT = "v4"
 TOOL_OPEN = "<|tool>"
@@ -48,6 +49,8 @@ DEFAULT_DPO_QUOTAS: Mapping[str, int] = MappingProxyType(
         "text_replay": 250,
     }
 )
+
+_PLAIN_ANCHOR_SLICE = "plain_general"
 
 _DPO_MINE_TOP_K: Mapping[str, int] = MappingProxyType(
     {
@@ -147,29 +150,74 @@ def verify_native_tool_tokenizer(tokenizer: TokenizerLike) -> dict[str, int]:
     return {token: int(parts[0]) for token, parts in ids.items()}
 
 
-def resolve_stream_special_ids(tokenizer: TokenizerLike) -> tuple[int, int]:
-    """Return ``(wait_token_id, newline_token_id)`` and verify both encode to one token."""
-    wait_ids = tokenizer.encode(STREAM_WAIT_TOKEN, add_special_tokens=False)
-    if len(wait_ids) != 1:
-        raise ValueError(f"Expected single token for {STREAM_WAIT_TOKEN!r}, got {wait_ids}")
-    newline_ids = tokenizer.encode("\n", add_special_tokens=False)
-    if len(newline_ids) != 1:
-        raise ValueError(f"Expected single token for newline, got {newline_ids}")
-    return int(wait_ids[0]), int(newline_ids[0])
+def resolve_single_token_id(tokenizer: Any, token_text: str) -> int:
+    """Resolve a single vocabulary token id, checking the raw vocab table before subword encoding."""
+    get_vocab = getattr(tokenizer, "get_vocab", None)
+    if callable(get_vocab):
+        vocab = get_vocab()
+        if token_text in vocab:
+            return int(vocab[token_text])
+    ids = tokenizer.encode(token_text, add_special_tokens=False)
+    if len(ids) != 1:
+        raise ValueError(f"Expected single token for {token_text!r}, got {ids}")
+    return int(ids[0])
 
 
-def resolve_dpo_decision_ids(tokenizer: TokenizerLike) -> tuple[int, int, int, int]:
+def encode_text_with_reserved_tokens(
+    tokenizer: Any, text: str, reserved_ids: Mapping[str, int] | None = None
+) -> list[int]:
+    """Encode ``text`` while splicing exact single-token vocab ids for reserved markers like ``<unused0>``."""
+    if not reserved_ids:
+        return tokenizer.encode(text, add_special_tokens=False)
+    active = {tok: tid for tok, tid in reserved_ids.items() if tok and tok in text}
+    if not active:
+        return tokenizer.encode(text, add_special_tokens=False)
+    pattern = re.compile("(" + "|".join(re.escape(tok) for tok in sorted(active, key=len, reverse=True)) + ")")
+    out: list[int] = []
+    for chunk in pattern.split(text):
+        if not chunk:
+            continue
+        if chunk in active:
+            out.append(int(active[chunk]))
+        else:
+            out.extend(tokenizer.encode(chunk, add_special_tokens=False))
+    return out
+
+
+def resolve_stream_special_ids(
+    tokenizer: Any, *, wait_token: str = STREAM_WAIT_TOKEN
+) -> tuple[int, int]:
+    """Return ``(wait_token_id, newline_token_id)`` and verify both resolve to single tokens."""
+    wait_id = resolve_single_token_id(tokenizer, wait_token)
+    newline_id = resolve_single_token_id(tokenizer, "\n")
+    return wait_id, newline_id
+
+
+def resolve_say_token_id(tokenizer: Any, *, say_token: str = STREAM_SAY_TOKEN) -> int | None:
+    """Return the single token id for a reserved say token, or ``None`` for legacy multi-token ``<say>``."""
+    if say_token == STREAM_SAY_TOKEN:
+        return None
+    return resolve_single_token_id(tokenizer, say_token)
+
+
+def resolve_dpo_decision_ids(
+    tokenizer: Any,
+    *,
+    wait_token: str = STREAM_WAIT_TOKEN,
+    say_token: str = STREAM_SAY_TOKEN,
+) -> tuple[int, int, int, int]:
     """Return pairwise-distinct ``(wait_id, newline_id, say_start_id, call_open_id)``."""
-    wait_id, newline_id = resolve_stream_special_ids(tokenizer)
-    say_ids = tokenizer.encode("<say> Hello", add_special_tokens=False)
-    say_ids_alt = tokenizer.encode("<say> 42", add_special_tokens=False)
-    call_ids = tokenizer.encode(CALL_OPEN, add_special_tokens=False)
-    if not say_ids or say_ids[0] != say_ids_alt[0]:
-        raise ValueError(f"Unstable <say> opening token id: {say_ids[:3]} vs {say_ids_alt[:3]}")
-    if len(call_ids) != 1:
-        raise ValueError(f"Expected single token for {CALL_OPEN}, got {call_ids}")
-    say_start_id = int(say_ids[0])
-    call_open_id = int(call_ids[0])
+    wait_id, newline_id = resolve_stream_special_ids(tokenizer, wait_token=wait_token)
+    say_single = resolve_say_token_id(tokenizer, say_token=say_token)
+    if say_single is not None:
+        say_start_id = say_single
+    else:
+        say_ids = tokenizer.encode("<say> Hello", add_special_tokens=False)
+        say_ids_alt = tokenizer.encode("<say> 42", add_special_tokens=False)
+        if not say_ids or say_ids[0] != say_ids_alt[0]:
+            raise ValueError(f"Unstable <say> opening token id: {say_ids[:3]} vs {say_ids_alt[:3]}")
+        say_start_id = int(say_ids[0])
+    call_open_id = resolve_single_token_id(tokenizer, CALL_OPEN)
     if len({wait_id, newline_id, say_start_id, call_open_id}) != 4:
         raise ValueError(
             "Decision token ids must be distinct: "
@@ -178,9 +226,49 @@ def resolve_dpo_decision_ids(tokenizer: TokenizerLike) -> tuple[int, int, int, i
     return wait_id, newline_id, say_start_id, call_open_id
 
 
-def adapt_system_prompt_for_stream(system_prompt: str) -> str:
-    """Substitute legacy ``<wait>`` mentions with the single-token ``.`` wait marker."""
-    return re.sub(r"<wait>", STREAM_WAIT_TOKEN, system_prompt)
+def warm_init_stream_tokens(
+    model: Any,
+    tokenizer: Any,
+    *,
+    wait_token: str,
+    say_token: str,
+) -> list[int]:
+    """Seed reserved wait/say embedding rows from semantic prototype averages while preserving row norm."""
+    targets: list[tuple[int, tuple[str, ...]]] = []
+    if wait_token != STREAM_WAIT_TOKEN:
+        targets.append((resolve_single_token_id(tokenizer, wait_token), ("wait", "silence", "pause")))
+    if say_token != STREAM_SAY_TOKEN:
+        targets.append((resolve_single_token_id(tokenizer, say_token), ("speak", "say", "reply")))
+    if not targets:
+        return []
+    emb_weight = model.get_input_embeddings().weight
+    seeded_ids: list[int] = []
+    with torch.no_grad():
+        for target_id, words in targets:
+            proto_ids: list[int] = []
+            for word in words:
+                proto_ids.extend(tokenizer.encode(word, add_special_tokens=False))
+            proto_ids = sorted(set(proto_ids))
+            if proto_ids:
+                proto_mean = emb_weight[proto_ids].float().mean(dim=0)
+                target_norm = emb_weight[target_id].float().norm().clamp_min(1e-6)
+                seeded = proto_mean * (target_norm / proto_mean.norm().clamp_min(1e-6))
+                emb_weight[target_id].copy_(seeded.to(dtype=emb_weight.dtype))
+            seeded_ids.append(target_id)
+    return seeded_ids
+
+
+def adapt_system_prompt_for_stream(
+    system_prompt: str,
+    *,
+    wait_token: str = STREAM_WAIT_TOKEN,
+    say_token: str = STREAM_SAY_TOKEN,
+) -> str:
+    """Substitute legacy ``<wait>`` and ``<say>`` markers with the configured stream control tokens."""
+    adapted = re.sub(r"<wait>", wait_token, system_prompt)
+    if say_token != STREAM_SAY_TOKEN:
+        adapted = re.sub(r"<say>", say_token, adapted)
+    return adapted
 
 
 def _read_tick_wav(path: str | Path) -> list[float]:
@@ -250,10 +338,16 @@ def _stream_bg_by_tick(record: Mapping[str, Any], tick_ms: int = TICK_MS) -> dic
 
 
 def build_stream_prefix_ids(
-    processor: Any, system_prompt: str, *, native: bool = False, single_tool: bool = False
+    processor: Any,
+    system_prompt: str,
+    *,
+    native: bool = False,
+    single_tool: bool = False,
+    wait_token: str = STREAM_WAIT_TOKEN,
+    say_token: str = STREAM_SAY_TOKEN,
 ) -> list[int]:
     """Build the Gemma 4 prefix token ids up to and including the single ``<|audio>`` opener."""
-    adapted = adapt_system_prompt_for_stream(system_prompt)
+    adapted = adapt_system_prompt_for_stream(system_prompt, wait_token=wait_token, say_token=say_token)
     if single_tool:
         adapted += "\n" + "".join(SINGLE_TOOL_DECLARATIONS)
     elif native:
@@ -263,12 +357,17 @@ def build_stream_prefix_ids(
         {"role": "user", "content": [{"type": "audio"}]},
     ]
     prompt_text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+    reserved: dict[str, int] = {}
+    if wait_token != STREAM_WAIT_TOKEN:
+        reserved[wait_token] = resolve_single_token_id(processor.tokenizer, wait_token)
+    if say_token != STREAM_SAY_TOKEN:
+        reserved[say_token] = resolve_single_token_id(processor.tokenizer, say_token)
     if "<|audio>" in prompt_text:
         prefix_text = prompt_text[: prompt_text.find("<|audio>") + len("<|audio>")]
-        ids = processor.tokenizer.encode(prefix_text, add_special_tokens=False)
+        ids = encode_text_with_reserved_tokens(processor.tokenizer, prefix_text, reserved)
     elif "<|audio|>" in prompt_text:
         prefix_text = prompt_text[: prompt_text.find("<|audio|>")]
-        ids = processor.tokenizer.encode(prefix_text, add_special_tokens=False)
+        ids = encode_text_with_reserved_tokens(processor.tokenizer, prefix_text, reserved)
         ids.append(AUDIO_BOS_TOKEN_ID)
     else:
         raise ValueError(f"Expected '<|audio>' or '<|audio|>' in Gemma 4 chat template, got: {prompt_text!r}")
@@ -281,11 +380,20 @@ def build_stream_prefix_ids(
 
 
 def build_text_replay_sequence(
-    record: Mapping[str, Any], processor: Any, *, action_weight: float
+    record: Mapping[str, Any],
+    processor: Any,
+    *,
+    action_weight: float,
+    wait_token: str = STREAM_WAIT_TOKEN,
+    say_token: str = STREAM_SAY_TOKEN,
 ) -> dict[str, Any]:
     """Compile a text-only replay row sharing the stream system prompt and tool declaration."""
     decls = SINGLE_TOOL_DECLARATIONS if record.get("stream_format") == SINGLE_TOOL_STREAM_FORMAT else TOOL_DECLARATIONS
-    adapted = adapt_system_prompt_for_stream(record["system_prompt"]) + "\n" + "".join(decls)
+    adapted = (
+        adapt_system_prompt_for_stream(record["system_prompt"], wait_token=wait_token, say_token=say_token)
+        + "\n"
+        + "".join(decls)
+    )
     prompt = processor.apply_chat_template(
         [
             {"role": "system", "content": [{"type": "text", "text": adapted}]},
@@ -294,8 +402,43 @@ def build_text_replay_sequence(
         tokenize=False,
         add_generation_prompt=True,
     )
+    reserved: dict[str, int] = {}
+    if wait_token != STREAM_WAIT_TOKEN:
+        reserved[wait_token] = resolve_single_token_id(processor.tokenizer, wait_token)
+    say_single = resolve_say_token_id(processor.tokenizer, say_token=say_token)
+    if say_single is not None:
+        reserved[say_token] = say_single
+    prefix = encode_text_with_reserved_tokens(processor.tokenizer, prompt, reserved)
+    if say_single is not None:
+        answer = [say_single] + processor.tokenizer.encode(
+            record["answer"].lstrip() + "<turn|>", add_special_tokens=False
+        )
+    else:
+        answer = processor.tokenizer.encode("<say> " + record["answer"] + "<turn|>", add_special_tokens=False)
+    total_len = len(prefix) + len(answer)
+    return {
+        "input_ids": prefix + answer,
+        "labels": [LABEL_IGNORE_INDEX] * len(prefix) + answer,
+        "loss_weights": [0.0] * len(prefix) + [action_weight] * len(answer),
+        "mm_token_type_ids": [0] * total_len,
+        "tick_positions": [],
+        "n_audio_tokens": 0,
+    }
+
+
+def build_plain_text_anchor_sequence(
+    record: Mapping[str, Any], processor: Any, *, action_weight: float = 1.0
+) -> dict[str, Any]:
+    """Compile a plain non-streaming chat, JSON, math, or standard tool-use row without stream tokens."""
+    messages = list(record["messages"])
+    if not messages or messages[-1].get("role") != "assistant":
+        raise ValueError(f"Plain text anchor {record.get('clip_id')!r} must end with an assistant message.")
+    prompt = processor.apply_chat_template(messages[:-1], tokenize=False, add_generation_prompt=True)
     prefix = processor.tokenizer.encode(prompt, add_special_tokens=False)
-    answer = processor.tokenizer.encode("<say> " + record["answer"] + "<turn|>", add_special_tokens=False)
+    assistant_text = str(messages[-1]["content"])
+    if not assistant_text.endswith("<turn|>"):
+        assistant_text = assistant_text + "<turn|>"
+    answer = processor.tokenizer.encode(assistant_text, add_special_tokens=False)
     total_len = len(prefix) + len(answer)
     return {
         "input_ids": prefix + answer,
@@ -314,6 +457,7 @@ def build_stream_sequence(
     wait_token_id: int,
     newline_token_id: int,
     *,
+    say_token_id: int | None = None,
     audio_token_id: int = AUDIO_TOKEN_ID,
     audio_tokens_per_tick: int = AUDIO_TOKENS_PER_TICK,
     wait_weight: float = 0.30,
@@ -377,7 +521,11 @@ def build_stream_sequence(
             loss_weights.append(wait_weight)
             mm_token_type_ids.append(0)
         else:
-            action_ids = tokenizer.encode(action_text, add_special_tokens=False) + [newline_token_id]
+            if say_token_id is not None and action_text.startswith(STREAM_SAY_TOKEN):
+                body = action_text[len(STREAM_SAY_TOKEN) :].lstrip()
+                action_ids = [say_token_id] + tokenizer.encode(body, add_special_tokens=False) + [newline_token_id]
+            else:
+                action_ids = tokenizer.encode(action_text, add_special_tokens=False) + [newline_token_id]
             input_ids.extend(action_ids)
             labels.extend(action_ids)
             loss_weights.extend([action_weight] * len(action_ids))
@@ -407,6 +555,8 @@ def select_stratified_dpo_records(
         by_slice[str(record["slice"])].append(record)
 
     selected: list[dict[str, Any]] = []
+    if quotas is None and _PLAIN_ANCHOR_SLICE in by_slice:
+        target[_PLAIN_ANCHOR_SLICE] = min(150, len(by_slice[_PLAIN_ANCHOR_SLICE]))
     for slice_name, quota in target.items():
         pool = list(by_slice.get(slice_name, []))
         if len(pool) < quota:

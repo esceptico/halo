@@ -45,6 +45,8 @@ class _FakeTokenizer:
     def __init__(self):
         self._vocab = {
             "<pad>": 0,
+            "<unused0>": 6,
+            "<unused1>": 7,
             ".": 10,
             "\n": 11,
             "<say>": 12,
@@ -59,6 +61,9 @@ class _FakeTokenizer:
             "<|audio>": AUDIO_BOS_TOKEN_ID,
         }
         self._next_id = 100
+
+    def get_vocab(self) -> dict[str, int]:
+        return dict(self._vocab)
 
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         if text in self._vocab:
@@ -109,7 +114,9 @@ class _FakeProcessor:
         parts = []
         for msg in messages:
             content = msg["content"]
-            if content[0]["type"] == "audio":
+            if isinstance(content, str):
+                parts.append(content)
+            elif content[0]["type"] == "audio":
                 parts.append("<|audio>")
             else:
                 parts.append(content[0]["text"])
@@ -294,11 +301,48 @@ def test_audio_stream_config_validation():
         AudioStreamArguments(audio_stream_mode=False, audio_stream_wait_weight=0.25)
     with pytest.raises(ValueError, match="audio_stream_wait_weight"):
         AudioStreamArguments(audio_stream_mode=True, audio_stream_wait_weight=0.0)
+    with pytest.raises(ValueError, match="audio_stream_warmup_tokens_only"):
+        AudioStreamArguments(audio_stream_mode=True, audio_stream_warmup_tokens_only=True)
     with pytest.raises(ValueError, match="audio_stream_mode on"):
         SFTScriptArguments(audio_stream_mode=True, tree_packing=True)
     with pytest.raises(ValueError, match="dpo_beta"):
         AudioStreamDPOScriptArguments(dpo_beta=0.0)
     assert AudioStreamArguments(audio_stream_mode=True, audio_stream_wait_weight=0.30).audio_stream_mode is True
+
+
+def test_reserved_unused_tokens_and_plain_text_anchor(tmp_path):
+    audio_rec = _audio_record(tmp_path, "u0", n_ticks=3)
+    plain_rec = {
+        "clip_id": "p0",
+        "slice": "plain_general",
+        "modality": "plain_text",
+        "messages": [
+            {"role": "user", "content": "Say hello."},
+            {"role": "assistant", "content": "Hello."},
+        ],
+    }
+    collator = AudioStreamDataCollator(
+        _FakeProcessor(),
+        max_length=512,
+        wait_token="<unused0>",
+        say_token="<unused1>",
+        include_tick_preferences=True,
+        require_single_tool=True,
+    )
+    assert collator.wait_id == 6
+    assert collator.say_token_id == 7
+    assert collator.say_start_id == 7
+
+    audio_batch = collator([audio_rec])
+    assert (audio_batch["labels"][0] == 6).sum().item() == 2
+    assert (audio_batch["labels"][0] == 7).sum().item() == 1
+    assert any(p.chosen_id == 7 and p.rejected_id == 6 for p in audio_batch["audio_stream_dpo_meta"].static_prefs)
+
+    plain_batch = collator([plain_rec])
+    assert plain_batch["audio_stream_dpo_meta"].is_audio is False
+    assert (plain_batch["labels"][0] == 6).sum().item() == 0
+    assert (plain_batch["labels"][0] == 7).sum().item() == 0
+    assert (plain_batch["labels"][0] != LABEL_IGNORE_INDEX).any()
 
 
 if __name__ == "__main__":

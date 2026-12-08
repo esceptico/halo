@@ -6,6 +6,8 @@ from typing import ClassVar
 import torch
 
 from halo.data.audio_stream import (
+    STREAM_SAY_TOKEN,
+    STREAM_WAIT_TOKEN,
     compute_audio_stream_weighted_loss,
     compute_tick_dpo_loss,
     mine_hard_wait_preferences,
@@ -34,6 +36,8 @@ class AudioStreamDPOTrainer(DistributedSFTTrainer):
         sft_anchor_weight: float = 0.15,
         wait_weight: float = 0.35,
         action_weight: float = 1.0,
+        wait_token: str = STREAM_WAIT_TOKEN,
+        say_token: str = STREAM_SAY_TOKEN,
         **kwargs,
     ):
         self.dpo_beta = dpo_beta
@@ -42,7 +46,9 @@ class AudioStreamDPOTrainer(DistributedSFTTrainer):
         self.action_weight = action_weight
         super().__init__(*args, **kwargs)
         tokenizer = resolve_tokenizer(self.processing_class)
-        self._wait_id, _, self._say_start_id, self._call_open_id = resolve_dpo_decision_ids(tokenizer)
+        self._wait_id, _, self._say_start_id, self._call_open_id = resolve_dpo_decision_ids(
+            tokenizer, wait_token=wait_token, say_token=say_token
+        )
         if find_peft_model(self.model) is None:
             raise ValueError(
                 "AudioStreamDPOTrainer requires a PEFT adapter model so disable_adapter() recovers the frozen reference."

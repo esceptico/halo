@@ -310,6 +310,11 @@ _TOKEN_RUN_INERT_FIELDS = (
     "audio_stream_mode",
     "audio_stream_wait_weight",
     "audio_stream_action_weight",
+    "audio_stream_wait_token",
+    "audio_stream_say_token",
+    "audio_stream_train_special_tokens",
+    "audio_stream_warmup_tokens_only",
+    "audio_stream_base_adapter_path",
     *TEMPLATE_COLUMN_KNOBS,
     *(f.name for f in fields(ConversationRenderArguments) if f.name != "train_on_completions_only"),
     *(f.name for f in fields(VisionTrainingArguments)),
@@ -333,6 +338,32 @@ class AudioStreamArguments(ValidatedConfig):
         default=1.0,
         metadata={"help": "Per-token cross-entropy weight on action and text-replay tokens when audio_stream_mode is on."},
     )
+    audio_stream_wait_token: str = field(
+        default=".",
+        metadata={"help": "Single-token wait marker for silent 200 ms ticks (e.g. '.' or '<unused0>')."},
+    )
+    audio_stream_say_token: str = field(
+        default="<say>",
+        metadata={"help": "Speak prefix marker ('<say>' or a single reserved token like '<unused1>')."},
+    )
+    audio_stream_train_special_tokens: bool = field(
+        default=False,
+        metadata={
+            "help": "Warm-seed and train reserved wait/say token rows via PEFT trainable_token_indices."
+        },
+    )
+    audio_stream_warmup_tokens_only: bool = field(
+        default=False,
+        metadata={
+            "help": "Stage-0 warmup: freeze the entire backbone and train only the reserved wait/say token rows."
+        },
+    )
+    audio_stream_base_adapter_path: str | None = field(
+        default=None,
+        metadata={
+            "help": "Optional prior adapter (e.g. Stage-0 token warmup) merged into base weights before attaching LoRA."
+        },
+    )
 
     def _validate_fields(self) -> None:
         super()._validate_fields()
@@ -343,12 +374,26 @@ class AudioStreamArguments(ValidatedConfig):
             audio_stream_wait_weight=self.audio_stream_wait_weight,
             audio_stream_action_weight=self.audio_stream_action_weight,
         )
+        require_text(
+            owner,
+            audio_stream_wait_token=self.audio_stream_wait_token,
+            audio_stream_say_token=self.audio_stream_say_token,
+        )
+        if self.audio_stream_warmup_tokens_only and not self.audio_stream_train_special_tokens:
+            raise ValueError(
+                f"{owner}: audio_stream_warmup_tokens_only requires audio_stream_train_special_tokens: true."
+            )
         if not self.audio_stream_mode:
             reject_non_default_args(
                 "Halo SFT with audio_stream_mode off",
                 self,
                 "audio_stream_wait_weight",
                 "audio_stream_action_weight",
+                "audio_stream_wait_token",
+                "audio_stream_say_token",
+                "audio_stream_train_special_tokens",
+                "audio_stream_warmup_tokens_only",
+                "audio_stream_base_adapter_path",
             )
 
 

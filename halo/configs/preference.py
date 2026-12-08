@@ -264,6 +264,18 @@ class AudioStreamDPOScriptArguments(CommonScriptArguments):
         default=1.0,
         metadata={"help": "Per-token weight on action and text-replay tokens inside the SFT anchor loss."},
     )
+    audio_stream_wait_token: str = field(
+        default=".",
+        metadata={"help": "Single-token wait marker for silent 200 ms ticks (e.g. '.' or '<unused0>')."},
+    )
+    audio_stream_say_token: str = field(
+        default="<say>",
+        metadata={"help": "Speak prefix marker ('<say>' or a single reserved token like '<unused1>')."},
+    )
+    audio_stream_train_special_tokens: bool = field(
+        default=False,
+        metadata={"help": "Include reserved wait/say token rows in PEFT trainable_token_indices during DPO."},
+    )
     dpo_quotas: dict[str, int] | None = field(
         default=None,
         metadata={"help": "Optional per-slice row quotas for stratified DPO sampling; unset uses DEFAULT_DPO_QUOTAS."},

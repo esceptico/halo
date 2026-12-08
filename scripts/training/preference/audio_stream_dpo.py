@@ -11,8 +11,11 @@ from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.preference import AudioStreamDPOScriptArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.data.audio_stream import (
+    STREAM_WAIT_TOKEN,
     AudioStreamDataset,
     load_audio_stream_records,
+    resolve_say_token_id,
+    resolve_single_token_id,
     select_stratified_dpo_records,
 )
 from halo.data.collators.audio_stream import AudioStreamDataCollator
@@ -104,22 +107,34 @@ def main():
     )
     model = policy.model
     if args.base_adapter_path:
-        adapter_dir = _resolve_adapter_dir(args.base_adapter_path)
-        if is_global_main_process():
-            logger.info("Merging reference adapter %s into base weights as pi_ref.", adapter_dir)
-        model = PeftModel.from_pretrained(model, adapter_dir).merge_and_unload()
+        for raw_adapter in [p.strip() for p in args.base_adapter_path.split(",") if p.strip()]:
+            adapter_dir = _resolve_adapter_dir(raw_adapter)
+            if is_global_main_process():
+                logger.info("Merging reference adapter %s into base weights as pi_ref.", adapter_dir)
+            model = PeftModel.from_pretrained(model, adapter_dir).merge_and_unload()
 
     tokenizer = apply_max_length(sft_config, args, model, policy.tokenizer)
     processing_class = install_resolved_tokenizer(policy.processing_class, tokenizer)
     apply_text_path_padding_side(tokenizer, vlm_run=True)
 
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
+    if args.audio_stream_train_special_tokens:
+        special_ids: list[int] = []
+        if args.audio_stream_wait_token != STREAM_WAIT_TOKEN:
+            special_ids.append(resolve_single_token_id(tokenizer, args.audio_stream_wait_token))
+        say_id = resolve_say_token_id(tokenizer, say_token=args.audio_stream_say_token)
+        if say_id is not None:
+            special_ids.append(say_id)
+        if special_ids:
+            peft_config.trainable_token_indices = special_ids
     log_model_info(model, tokenizer)
 
     collator = AudioStreamDataCollator(
         processing_class,
         records=train_dataset.records,
         max_length=sft_config.max_length,
+        wait_token=args.audio_stream_wait_token,
+        say_token=args.audio_stream_say_token,
         include_tick_preferences=True,
         require_single_tool=True,
     )
@@ -142,6 +157,8 @@ def main():
         sft_anchor_weight=args.sft_anchor_weight,
         wait_weight=args.audio_stream_wait_weight,
         action_weight=args.audio_stream_action_weight,
+        wait_token=args.audio_stream_wait_token,
+        say_token=args.audio_stream_say_token,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=False),
     )
     run_trainer(trainer, context, method_name="AudioStreamDPO", extra_start_log=["modality: audio_stream"])

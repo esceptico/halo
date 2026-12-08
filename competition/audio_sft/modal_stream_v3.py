@@ -176,6 +176,7 @@ def _rollout_clip_kv_stream(
     *,
     native: bool = False,
     single_tool: bool = False,
+    say_token: str = "<say>",
 ) -> list[dict[str, Any]]:
     """True incremental `past_key_values` 200 ms streaming rollout for one held-out clip."""
     import numpy as np
@@ -319,7 +320,10 @@ def _rollout_clip_kv_stream(
                 pending_tokens = [gen_ids[-1], nl_id]
 
             raw_text = tok.decode(gen_ids, skip_special_tokens=not native)
-            norm_text = pred_norm(raw_text)
+            norm_input = raw_text
+            if say_token != "<say>" and norm_input.startswith(say_token):
+                norm_input = "<say> " + norm_input[len(say_token) :].lstrip()
+            norm_text = pred_norm(norm_input)
             pred = {"tick": idx, "text": norm_text}
             if not legacy or native:
                 pred.update(raw_text=raw_text, bg=bg_lines)

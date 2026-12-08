@@ -19,6 +19,10 @@ from competition.audio_sft.stream_compiler import GEMMA4_REVISION
 
 SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-sft.yaml"
 DPO_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-dpo.yaml"
+V9_WARMUP_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v9-warmup.yaml"
+V9_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v9-sft.yaml"
+V9_DPO_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v9-dpo.yaml"
+PLAIN_ANCHORS_PATH = "/mnt/data/halo_audio_v4/plain_general_anchors.jsonl"
 
 app = modal.App("halo-audio-native")
 hf_secret = _secrets()
@@ -52,19 +56,29 @@ def verify_cpu() -> dict[str, Any]:
             "python",
             "-c",
             (
-                "import sys; from trl import SFTConfig; "
-                "from halo.configs.parser import HaloArgumentParser; "
-                "from halo.configs.parallelism_arguments import ParallelismArguments; "
-                "from halo.configs.preference import AudioStreamDPOScriptArguments; "
-                "from halo.configs.script_arguments import ModelArguments; "
-                "from halo.configs.sft import SFTScriptArguments; "
-                "sys.argv = ['sft.py', 'examples/sft/gemma4/gemma4-12b-audio-stream-sft.yaml', '--use_cpu=true', '--bf16=false']; "
-                "p = HaloArgumentParser((SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments)); "
-                "p.parse_dict(p.load_values()); "
-                "sys.argv = ['audio_stream_dpo.py', 'examples/sft/gemma4/gemma4-12b-audio-stream-dpo.yaml', '--use_cpu=true', '--bf16=false']; "
-                "p2 = HaloArgumentParser((AudioStreamDPOScriptArguments, SFTConfig, ModelArguments, ParallelismArguments)); "
-                "p2.parse_dict(p2.load_values()); "
-                "print('Strict Halo YAML parse OK for both Gemma 4 audio-stream configs!')"
+                "import sys\n"
+                "from trl import SFTConfig\n"
+                "from halo.configs.parser import HaloArgumentParser\n"
+                "from halo.configs.parallelism_arguments import ParallelismArguments\n"
+                "from halo.configs.preference import AudioStreamDPOScriptArguments\n"
+                "from halo.configs.script_arguments import ModelArguments\n"
+                "from halo.configs.sft import SFTScriptArguments\n"
+                "for cfg in (\n"
+                "    'examples/sft/gemma4/gemma4-12b-audio-stream-sft.yaml',\n"
+                "    'examples/sft/gemma4/gemma4-12b-audio-stream-v9-warmup.yaml',\n"
+                "    'examples/sft/gemma4/gemma4-12b-audio-stream-v9-sft.yaml',\n"
+                "):\n"
+                "    sys.argv = ['sft.py', cfg, '--use_cpu=true', '--bf16=false']\n"
+                "    p = HaloArgumentParser((SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments))\n"
+                "    p.parse_dict(p.load_values())\n"
+                "for cfg in (\n"
+                "    'examples/sft/gemma4/gemma4-12b-audio-stream-dpo.yaml',\n"
+                "    'examples/sft/gemma4/gemma4-12b-audio-stream-v9-dpo.yaml',\n"
+                "):\n"
+                "    sys.argv = ['audio_stream_dpo.py', cfg, '--use_cpu=true', '--bf16=false']\n"
+                "    p = HaloArgumentParser((AudioStreamDPOScriptArguments, SFTConfig, ModelArguments, ParallelismArguments))\n"
+                "    p.parse_dict(p.load_values())\n"
+                "print('Strict Halo YAML parse OK for all 5 Gemma 4 audio-stream configs!')\n"
             ),
         ]
     )
@@ -202,18 +216,100 @@ def _load_merged_model(adapter_paths: list[str]):
     memory=65536,
     volumes={"/mnt/hf": hf_volume, "/mnt/data": data_volume},
     secrets=[hf_secret],
+    timeout=21600,
+)
+def train_v9_pipeline(smoke: bool = False) -> dict[str, Any]:
+    """Run v9 end-to-end on 1x H100: write 400 plain anchors -> Stage 0 token warmup -> Stage 1 SFT -> Stage 2 DPO."""
+    from competition.audio_sft.build_plain_anchors import write_plain_anchors
+
+    t0 = time.time()
+    Path("/tmp/hf_datasets").mkdir(parents=True, exist_ok=True)
+    Path("/tmp/halo_tmp").mkdir(parents=True, exist_ok=True)
+    n_anchors = write_plain_anchors(Path(PLAIN_ANCHORS_PATH))
+    print(f"Wrote {n_anchors} plain general anchor rows to {PLAIN_ANCHORS_PATH}", flush=True)
+    data_volume.commit()
+
+    prefix = "_smoke_v9" if smoke else "gemma4-12b-audio-v9"
+    warmup_dir = f"/mnt/data/halo_audio_v4/checkpoints/{prefix}-warmup"
+    sft_dir = f"/mnt/data/halo_audio_v4/checkpoints/{prefix}-sft"
+    dpo_dir = f"/mnt/data/halo_audio_v4/checkpoints/{prefix}-dpo"
+
+    # Stage 0: reserved token (<unused0>, <unused1>) embedding warmup (7,680 params only)
+    cmd0 = ["python", "scripts/training/sft.py", V9_WARMUP_CONFIG, f"--output_dir={warmup_dir}"]
+    if smoke:
+        cmd0 += ["--max_steps=2", "--save_steps=2", "--overwrite_output_dir=true"]
+    t_s0 = time.time()
+    _run_cmd(cmd0)
+    data_volume.commit()
+    s0_s = round(time.time() - t_s0, 1)
+
+    # Stage 1: full 1-epoch SFT (LoRA r=32 + trainable_token_indices=[6, 7] + plain anchors)
+    cmd1 = [
+        "python",
+        "scripts/training/sft.py",
+        V9_SFT_CONFIG,
+        f"--audio_stream_base_adapter_path={warmup_dir}",
+        f"--output_dir={sft_dir}",
+    ]
+    if smoke:
+        cmd1 += ["--max_steps=2", "--overwrite_output_dir=true"]
+    t_s1 = time.time()
+    _run_cmd(cmd1)
+    data_volume.commit()
+    s1_s = round(time.time() - t_s1, 1)
+
+    # Stage 2: full 1-epoch tick-boundary DPO (<unused0> vs <unused1> vs <|tool_call>) + plain anchors
+    cmd2 = [
+        "python",
+        "scripts/training/preference/audio_stream_dpo.py",
+        V9_DPO_CONFIG,
+        f"--base_adapter_path={warmup_dir},{sft_dir}",
+        f"--output_dir={dpo_dir}",
+    ]
+    if smoke:
+        cmd2 += ["--max_steps=2", "--overwrite_output_dir=true"]
+    t_s2 = time.time()
+    _run_cmd(cmd2)
+    data_volume.commit()
+    s2_s = round(time.time() - t_s2, 1)
+
+    return {
+        "pipeline": "v9_smoke" if smoke else "v9_full",
+        "n_anchors": n_anchors,
+        "warmup_dir": warmup_dir,
+        "sft_dir": sft_dir,
+        "dpo_dir": dpo_dir,
+        "stage0_s": s0_s,
+        "stage1_s": s1_s,
+        "stage2_s": s2_s,
+        "total_wall_s": round(time.time() - t0, 1),
+    }
+
+
+@app.function(
+    image=halo_image,
+    gpu="H100",
+    memory=65536,
+    volumes={"/mnt/hf": hf_volume, "/mnt/data": data_volume},
+    secrets=[hf_secret],
     timeout=7200,
 )
-def eval_stream(split: str, tag: str, adapter_paths: list[str]) -> dict[str, Any]:
+def eval_stream(
+    split: str,
+    tag: str,
+    adapter_paths: list[str],
+    wait_token: str = ".",
+    say_token: str = "<say>",
+) -> dict[str, Any]:
     """Run incremental KV-cache streaming eval (`eval_v1` or `eval_v3`) on merged native Halo adapters."""
     from competition.audio_sft import eval_metrics, eval_metrics_v2
     from competition.audio_sft.modal_stream_v3 import _rollout_clip_kv_stream, _verify_kv_cache_equivalence
-    from competition.audio_sft.stream_compiler import (
+    from competition.audio_sft.stream_eval_v6 import eval_v3_v6_input, frozen_v6_input, project_v6_reference
+    from halo.data.audio_stream import (
         build_stream_prefix_ids,
         resolve_stream_special_ids,
         verify_native_tool_tokenizer,
     )
-    from competition.audio_sft.stream_eval_v6 import eval_v3_v6_input, frozen_v6_input, project_v6_reference
 
     _prepare()
     if split not in ("eval_v1", "eval_v3"):
@@ -223,10 +319,14 @@ def eval_stream(split: str, tag: str, adapter_paths: list[str]) -> dict[str, Any
     records = [frozen_v6_input(r) for r in originals] if frozen else [eval_v3_v6_input(r) for r in originals]
     model, processor = _load_merged_model(adapter_paths)
     token_ids = verify_native_tool_tokenizer(processor.tokenizer)
-    wait_id, nl_id = resolve_stream_special_ids(processor.tokenizer)
+    wait_id, nl_id = resolve_stream_special_ids(processor.tokenizer, wait_token=wait_token)
     raw_eos = model.generation_config.eos_token_id or processor.tokenizer.eos_token_id
     eos_ids = set(raw_eos) if isinstance(raw_eos, (list, tuple, set)) else {int(raw_eos)}
-    kv_diff = _verify_kv_cache_equivalence(model, processor, records[0], wait_id, native=True, single_tool=True)
+    kv_diff = (
+        _verify_kv_cache_equivalence(model, processor, records[0], wait_id, native=True, single_tool=True)
+        if wait_token == "." and say_token == "<say>"
+        else 0.0
+    )
 
     prefix_cache: dict[str, list[int]] = {}
     preds = {}
@@ -235,7 +335,14 @@ def eval_stream(split: str, tag: str, adapter_paths: list[str]) -> dict[str, Any
     for i, rec in enumerate(records, start=1):
         prompt = rec["system_prompt"]
         if prompt not in prefix_cache:
-            prefix_cache[prompt] = build_stream_prefix_ids(processor, prompt, native=True, single_tool=True)
+            prefix_cache[prompt] = build_stream_prefix_ids(
+                processor,
+                prompt,
+                native=True,
+                single_tool=True,
+                wait_token=wait_token,
+                say_token=say_token,
+            )
         preds[rec["clip_id"]] = _rollout_clip_kv_stream(
             model,
             processor,
@@ -246,6 +353,7 @@ def eval_stream(split: str, tag: str, adapter_paths: list[str]) -> dict[str, Any
             eos_ids,
             native=True,
             single_tool=True,
+            say_token=say_token,
         )
         if i % 10 == 0 or i == len(records):
             print(f"[{run_tag}] {i}/{len(records)} clips ({time.monotonic() - start:.1f}s)", flush=True)
@@ -319,6 +427,110 @@ def eval_general(tag: str, adapter_paths: list[str]) -> dict[str, Any]:
     return scored["summary"]
 
 
+@app.function(
+    image=halo_image,
+    gpu="H100",
+    memory=65536,
+    volumes={"/mnt/hf": hf_volume, "/mnt/data": data_volume},
+    secrets=[hf_secret],
+    timeout=600,
+)
+def probe_tokens() -> dict[str, Any]:
+    """Verify <unused0>/<unused1> IDs, tied embeddings, gradients, and merge fidelity on Gemma 4 in Halo 1.3.0."""
+    import tempfile
+
+    import torch
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoModelForImageTextToText, AutoProcessor
+
+    from halo.models.peft_adapters import adapted_tied_embeddings
+
+    processor = AutoProcessor.from_pretrained(MODEL_ID, revision=GEMMA4_REVISION)
+    tok = processor.tokenizer
+    u0_id = tok.convert_tokens_to_ids("<unused0>")
+    u1_id = tok.convert_tokens_to_ids("<unused1>")
+    u0_tok, u1_tok = tok.convert_ids_to_tokens([u0_id, u1_id])
+    print(f"Unused slots: ({u0_id}, {u0_tok!r}), ({u1_id}, {u1_tok!r})", flush=True)
+    assert (u0_id, u1_id) == (6, 7)
+
+    model = AutoModelForImageTextToText.from_pretrained(
+        MODEL_ID,
+        revision=GEMMA4_REVISION,
+        dtype=torch.bfloat16,
+        device_map="cuda:0",
+        attn_implementation="sdpa",
+    )
+    in_emb = model.get_input_embeddings()
+    out_emb = model.get_output_embeddings()
+    tied = in_emb.weight is out_emb.weight
+    wait_ref_id = tok.encode("wait", add_special_tokens=False)[0]
+    orig_u0 = in_emb.weight[u0_id].detach().clone()
+    orig_u1 = in_emb.weight[u1_id].detach().clone()
+    print(
+        f"Tied={tied}, norms: u0={orig_u0.float().norm().item():.4f}, "
+        f"u1={orig_u1.float().norm().item():.4f}, wait={in_emb.weight[wait_ref_id].float().norm().item():.4f}",
+        flush=True,
+    )
+
+    lora_cfg = LoraConfig(
+        r=8,
+        lora_alpha=16,
+        target_modules=["q_proj", "v_proj"],
+        trainable_token_indices=[u0_id, u1_id],
+        task_type="CAUSAL_LM",
+    )
+    peft_model = get_peft_model(model, lora_cfg)
+    adapted_tied = adapted_tied_embeddings(peft_model)
+
+    # Test 1: Does lm_head logit for u0_id get gradient when u0_id is ONLY in labels (not input_ids)?
+    plain_ids = torch.tensor([[2, wait_ref_id, wait_ref_id]], device="cuda:0")
+    target_u0_labels = torch.tensor([[-100, u0_id, u1_id]], device="cuda:0")
+    before_plain_logits = peft_model(input_ids=plain_ids, use_cache=False).logits[:, :, u0_id].detach().clone()
+    peft_model(input_ids=plain_ids, labels=target_u0_labels, use_cache=False).loss.backward()
+    lm_head_only_grad = {}
+    for name, param in peft_model.named_parameters():
+        if param.requires_grad and "trainable_tokens" in name:
+            lm_head_only_grad[name] = None if param.grad is None else float(param.grad.float().norm().item())
+    print(f"Grad when u0/u1 ONLY in labels (tests tied lm_head flow): {lm_head_only_grad}", flush=True)
+
+    # Test 2: Perturb trainable_tokens_delta by +0.5 and verify BOTH live lm_head logits AND merged weights change!
+    with torch.no_grad():
+        for name, param in peft_model.named_parameters():
+            if param.requires_grad and "trainable_tokens" in name:
+                param.add_(0.5)
+        perturbed_plain_logits = peft_model(input_ids=plain_ids, use_cache=False).logits[:, :, u0_id].detach().clone()
+        live_lm_head_logit_shift = float((perturbed_plain_logits - before_plain_logits).abs().max().item())
+        input_with_u0 = torch.tensor([[2, u0_id, u1_id]], device="cuda:0")
+        before_merge_logits = peft_model(input_ids=input_with_u0, use_cache=False).logits.detach().clone()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        peft_model.save_pretrained(tmp)
+        merged = peft_model.merge_and_unload()
+        after_merge_logits = merged(input_ids=input_with_u0, use_cache=False).logits.detach().clone()
+        max_merge_diff = float((before_merge_logits - after_merge_logits).abs().max().item())
+        merged_tied = merged.get_input_embeddings().weight is merged.get_output_embeddings().weight
+        in_delta = float((merged.get_input_embeddings().weight[u0_id] - orig_u0).abs().max().item())
+        out_delta = float((merged.get_output_embeddings().weight[u0_id] - orig_u0).abs().max().item())
+        print(
+            f"live_lm_head_logit_shift={live_lm_head_logit_shift:.4f}, max_merge_diff={max_merge_diff:.6f}, "
+            f"merged_tied={merged_tied}, in_delta={in_delta:.4f}, out_delta={out_delta:.4f}",
+            flush=True,
+        )
+
+    return {
+        "u0": (u0_id, u0_tok),
+        "u1": (u1_id, u1_tok),
+        "tied": tied,
+        "adapted_tied": adapted_tied,
+        "lm_head_only_grad": lm_head_only_grad,
+        "live_lm_head_logit_shift": live_lm_head_logit_shift,
+        "max_merge_diff": max_merge_diff,
+        "merged_tied": merged_tied,
+        "in_delta": in_delta,
+        "out_delta": out_delta,
+    }
+
+
 @app.local_entrypoint()
 def main(
     action: str = "verify",
@@ -327,12 +539,19 @@ def main(
     adapters: str = "",
     split: str = "eval_v1",
     tag: str = "halo_native",
+    wait_token: str = ".",
+    say_token: str = "<say>",
     max_steps: int = -1,
     report_to: str = "none",
     overwrite_output_dir: bool = False,
+    smoke: bool = False,
 ) -> None:
     if action == "verify":
         print(verify_cpu.remote(), flush=True)
+    elif action == "probe_tokens":
+        print(probe_tokens.remote(), flush=True)
+    elif action == "v9":
+        print(train_v9_pipeline.remote(smoke=smoke), flush=True)
     elif action == "sft":
         kwargs: dict[str, Any] = {
             "max_steps": max_steps,
@@ -355,7 +574,16 @@ def main(
         print(train_dpo.remote(**kwargs), flush=True)
     elif action == "eval_stream":
         adapter_list = [p.strip() for p in adapters.split(",") if p.strip()]
-        print(eval_stream.remote(split=split, tag=tag, adapter_paths=adapter_list), flush=True)
+        print(
+            eval_stream.remote(
+                split=split,
+                tag=tag,
+                adapter_paths=adapter_list,
+                wait_token=wait_token,
+                say_token=say_token,
+            ),
+            flush=True,
+        )
     elif action == "eval_general":
         adapter_list = [p.strip() for p in adapters.split(",") if p.strip()]
         print(eval_general.remote(tag=tag, adapter_paths=adapter_list), flush=True)

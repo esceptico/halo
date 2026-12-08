@@ -2,7 +2,9 @@
 """Distributed SFT (text or VLM): the model class follows the checkpoint, the data path the run."""
 
 import logging
+from pathlib import Path
 
+from peft import PeftModel, TrainableTokensConfig
 from trl import SFTConfig
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
@@ -13,9 +15,13 @@ from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.configs.sft import TREE_PACKING_FIELDS, SFTScriptArguments
 from halo.data.audio_stream import (
+    STREAM_WAIT_TOKEN,
     AudioStreamDataset,
     build_audio_stream_loss_fn,
     load_audio_stream_records,
+    resolve_say_token_id,
+    resolve_single_token_id,
+    warm_init_stream_tokens,
 )
 from halo.data.collators.audio_stream import AudioStreamDataCollator
 from halo.data.collators.collator_rules import (
@@ -297,6 +303,33 @@ def _prepare_vlm_data(
     return ds["train"], ds["test"], None, collator
 
 
+def _resolve_adapter_dir(raw_path: str) -> str:
+    root = Path(raw_path)
+    if (root / "adapter_config.json").is_file():
+        return str(root)
+    candidates = sorted(
+        (p for p in root.glob("checkpoint-*") if (p / "adapter_config.json").is_file()),
+        key=lambda p: int(p.name.split("-", 1)[1]) if p.name.split("-", 1)[1].isdigit() else -1,
+    )
+    if not candidates:
+        raise FileNotFoundError(f"No adapter_config.json found in {root} or its checkpoint-* subdirectories.")
+    return str(candidates[-1])
+
+
+def _resolve_reserved_stream_ids(tokenizer, args) -> list[int]:
+    ids: list[int] = []
+    if args.audio_stream_wait_token != STREAM_WAIT_TOKEN:
+        ids.append(resolve_single_token_id(tokenizer, args.audio_stream_wait_token))
+    say_id = resolve_say_token_id(tokenizer, say_token=args.audio_stream_say_token)
+    if say_id is not None:
+        ids.append(say_id)
+    if not ids:
+        raise ValueError(
+            "audio_stream_train_special_tokens requires a non-default audio_stream_wait_token or audio_stream_say_token."
+        )
+    return ids
+
+
 def _reject_unsupported_audio_stream_options(args, sft_config, dist_args) -> None:
     """Refuse options incompatible with continuous 200 ms audio-stream SFT before loading the model."""
     requirements = {
@@ -471,7 +504,39 @@ def main():
     processing_class = install_resolved_tokenizer(policy.processing_class, tokenizer)
     apply_text_path_padding_side(tokenizer, is_vlm)
 
-    peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
+    if audio_stream_run and args.audio_stream_base_adapter_path:
+        for raw_adapter in [p.strip() for p in args.audio_stream_base_adapter_path.split(",") if p.strip()]:
+            adapter_dir = _resolve_adapter_dir(raw_adapter)
+            if is_global_main_process():
+                logger.info("Merging prior audio-stream adapter %s into base weights.", adapter_dir)
+            model = PeftModel.from_pretrained(model, adapter_dir).merge_and_unload()
+
+    if audio_stream_run and args.audio_stream_warmup_tokens_only:
+        special_ids = _resolve_reserved_stream_ids(tokenizer, args)
+        if not args.audio_stream_base_adapter_path:
+            warm_init_stream_tokens(
+                model,
+                tokenizer,
+                wait_token=args.audio_stream_wait_token,
+                say_token=args.audio_stream_say_token,
+            )
+        for param in model.parameters():
+            param.requires_grad = False
+        peft_config = TrainableTokensConfig(token_indices=special_ids, target_modules=["embed_tokens"])
+    else:
+        peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
+        if audio_stream_run and args.audio_stream_train_special_tokens:
+            special_ids = _resolve_reserved_stream_ids(tokenizer, args)
+            if not args.audio_stream_base_adapter_path:
+                warm_init_stream_tokens(
+                    model,
+                    tokenizer,
+                    wait_token=args.audio_stream_wait_token,
+                    say_token=args.audio_stream_say_token,
+                )
+            if peft_config is None:
+                raise ValueError("audio_stream_train_special_tokens requires use_peft: true.")
+            peft_config.trainable_token_indices = special_ids
     apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm)
     log_model_info(model, tokenizer)
     if args.tree_packing:
@@ -502,6 +567,8 @@ def main():
             processing_class,
             records=train_dataset.records,
             max_length=sft_config.max_length,
+            wait_token=args.audio_stream_wait_token,
+            say_token=args.audio_stream_say_token,
         )
         compute_loss_func = build_audio_stream_loss_fn(
             wait_id=collator.wait_id,

@@ -12,13 +12,17 @@ from halo.data.audio_stream import (
     NATIVE_STREAM_FORMAT,
     SAMPLE_RATE,
     SINGLE_TOOL_STREAM_FORMAT,
+    STREAM_SAY_TOKEN,
+    STREAM_WAIT_TOKEN,
     TickPreference,
+    build_plain_text_anchor_sequence,
     build_static_tick_preferences,
     build_stream_prefix_ids,
     build_stream_sequence,
     build_text_replay_sequence,
     iter_stream_audio,
     resolve_dpo_decision_ids,
+    resolve_say_token_id,
     resolve_stream_special_ids,
     verify_native_tool_tokenizer,
 )
@@ -47,6 +51,8 @@ class AudioStreamDataCollator:
         *,
         records: Sequence[Mapping[str, Any]] | None = None,
         max_length: int | None = None,
+        wait_token: str = STREAM_WAIT_TOKEN,
+        say_token: str = STREAM_SAY_TOKEN,
         include_tick_preferences: bool = False,
         require_single_tool: bool = False,
     ):
@@ -55,19 +61,22 @@ class AudioStreamDataCollator:
         self.feature_extractor = processor.feature_extractor
         self.records = records
         self.max_length = max_length
+        self.wait_token = wait_token
+        self.say_token = say_token
         self.include_tick_preferences = include_tick_preferences
         self.require_single_tool = require_single_tool
         self.pad_token_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
         self._prefix_cache: dict[tuple[str, bool, bool], list[int]] = {}
+        self.say_token_id = resolve_say_token_id(self.tokenizer, say_token=say_token)
 
         if include_tick_preferences:
             self.wait_id, self.newline_id, self.say_start_id, self.call_open_id = resolve_dpo_decision_ids(
-                self.tokenizer
+                self.tokenizer, wait_token=wait_token, say_token=say_token
             )
             verify_native_tool_tokenizer(self.tokenizer)
         else:
-            self.wait_id, self.newline_id = resolve_stream_special_ids(self.tokenizer)
-            self.say_start_id = None
+            self.wait_id, self.newline_id = resolve_stream_special_ids(self.tokenizer, wait_token=wait_token)
+            self.say_start_id = self.say_token_id
             self.call_open_id = None
             if records and any(
                 rec.get("stream_format") in (NATIVE_STREAM_FORMAT, SINGLE_TOOL_STREAM_FORMAT) for rec in records
@@ -85,7 +94,14 @@ class AudioStreamDataCollator:
         key = (system_prompt, native, single_tool)
         cached = self._prefix_cache.get(key)
         if cached is None:
-            cached = build_stream_prefix_ids(self.processor, system_prompt, native=native, single_tool=single_tool)
+            cached = build_stream_prefix_ids(
+                self.processor,
+                system_prompt,
+                native=native,
+                single_tool=single_tool,
+                wait_token=self.wait_token,
+                say_token=self.say_token,
+            )
             self._prefix_cache[key] = cached
         return cached
 
@@ -105,6 +121,20 @@ class AudioStreamDataCollator:
 
         for raw in examples:
             record = self._resolve_record(raw)
+            modality = record.get("modality")
+            if modality == "plain_text":
+                seq = build_plain_text_anchor_sequence(record, self.processor, action_weight=1.0)
+                if self.include_tick_preferences:
+                    dpo_meta = AudioStreamDpoMeta(
+                        is_audio=False,
+                        slice_name=str(record.get("slice", "plain_general")),
+                        tick_positions=(),
+                        static_prefs=(),
+                        mine_wait_ticks=(),
+                    )
+                compiled.append(seq)
+                continue
+
             stream_fmt = record.get("stream_format")
             if self.require_single_tool and stream_fmt != SINGLE_TOOL_STREAM_FORMAT:
                 raise ValueError(
@@ -113,12 +143,18 @@ class AudioStreamDataCollator:
                 )
             single_tool = stream_fmt == SINGLE_TOOL_STREAM_FORMAT
             native = stream_fmt in (NATIVE_STREAM_FORMAT, SINGLE_TOOL_STREAM_FORMAT)
-            is_text = record.get("modality") == "text"
+            is_text = modality == "text"
 
             if is_text:
                 if not native:
                     raise ValueError(f"Text replay row {record.get('clip_id')!r} requires native stream format.")
-                seq = build_text_replay_sequence(record, self.processor, action_weight=1.0)
+                seq = build_text_replay_sequence(
+                    record,
+                    self.processor,
+                    action_weight=1.0,
+                    wait_token=self.wait_token,
+                    say_token=self.say_token,
+                )
                 if self.include_tick_preferences:
                     dpo_meta = AudioStreamDpoMeta(
                         is_audio=False,
@@ -135,6 +171,7 @@ class AudioStreamDataCollator:
                     prefix_ids=prefix,
                     wait_token_id=self.wait_id,
                     newline_token_id=self.newline_id,
+                    say_token_id=self.say_token_id,
                     audio_token_id=AUDIO_TOKEN_ID,
                 )
                 pcm = np.asarray(list(iter_stream_audio(record)), dtype=np.float32).reshape(-1)
