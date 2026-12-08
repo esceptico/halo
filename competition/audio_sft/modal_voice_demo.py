@@ -35,6 +35,51 @@ DEFAULT_SYSTEM_PROMPT = (
     "work, including updates or cancellations in its query. Use current matching tool results, not old updates."
 )
 
+PRESET_EXAMPLES: dict[str, dict[str, Any]] = {
+    "qa": {
+        "id": "qa",
+        "label": "Direct QA (3.6s)",
+        "desc": "Held-out eval_v1 QA: expects answer right after question ends (~2.6s).",
+        "wav_path": "/mnt/data/halo_audio_v1/wavs/eval_qa_000.wav",
+        "bg": [],
+    },
+    "timespeak": {
+        "id": "timespeak",
+        "label": "TimeSpeak Delay (8.0s)",
+        "desc": "Held-out eval_v1 delayed answer: holds silence through requested countdown, then speaks (~6.0s).",
+        "wav_path": "/mnt/data/halo_audio_v1/wavs/eval_ts_000.wav",
+        "bg": [],
+    },
+    "cuespeak": {
+        "id": "cuespeak",
+        "label": "CueSpeak + Distractors (14.1s)",
+        "desc": "Held-out eval_v3 cue task: ignores distractors until the cue word, then speaks (~13.5s).",
+        "wav_path": "/mnt/data/halo_audio_v3/wavs/eval_v3_cuespeak_0001.wav",
+        "bg": [],
+    },
+    "hard_neg": {
+        "id": "hard_neg",
+        "label": "Restraint: Real AMI Speech (5.7s)",
+        "desc": "Held-out eval_v3 real AMI meeting chatter: expects 100% silence (<unused0> on every tick).",
+        "wav_path": "/mnt/data/halo_audio_v3/wavs/eval_v3_real_ami_0002.wav",
+        "bg": [],
+    },
+    "delegate_weave": {
+        "id": "delegate_weave",
+        "label": "Delegate + Tool Weave (7.6s)",
+        "desc": "Held-out eval_v3 flight lookup: emits call:delegate (~4.7s), weaves injected tool response (~6.7s) into speech.",
+        "wav_path": "/mnt/data/halo_audio_v3/wavs/eval_v3_delegate_bg_0000.wav",
+        "bg": [{"tick": 33, "request_id": "r1", "result": "Iberia six four two is delayed 35 minutes"}],
+    },
+    "cancel": {
+        "id": "cancel",
+        "label": "Delegate + Cancel (8.1s)",
+        "desc": "Held-out eval_v3 cancellation: dispatches lookup (~2.7s), cancels via call:delegate (~7.2s), ignores stale result.",
+        "wav_path": "/mnt/data/halo_audio_v3/wavs/eval_v3_delegate_bg_0001.wav",
+        "bg": [{"tick": 38, "request_id": "r1", "result": "Thursday evening: standup at 10 and no other meetings"}],
+    },
+}
+
 demo_image = (
     modal.Image.from_registry("public.ecr.aws/whitecircle/halo:hopper-1.3.0")
     .entrypoint([])
@@ -167,6 +212,12 @@ HTML_PAGE = r"""<!doctype html>
   </div>
 
   <div class="card">
+    <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">Pre-defined Held-Out Examples (plays audio aloud + streams 200 ms ticks live on H100)</div>
+    <div id="presets" class="row"></div>
+    <div id="presetDesc" style="font-size:12px;color:var(--muted);margin-top:8px;"></div>
+  </div>
+
+  <div class="card">
     <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">200 ms Tick Stream</div>
     <div id="ticks" class="ticks"></div>
   </div>
@@ -205,6 +256,9 @@ let procNode = null;
 let pcmQueue = [];
 let speakingTts = false;
 let reqCounter = 0;
+let presetTimer = null;
+let presetAudioSrc = null;
+let presetList = [];
 
 const $ = (id) => document.getElementById(id);
 
@@ -225,8 +279,13 @@ function appendTick(kind) {
 function appendFeed(cls, meta, body) {
   const div = document.createElement("div");
   div.className = "msg " + cls;
-  div.innerHTML = `<div class="meta">${meta}</div><div></div>`;
-  div.lastChild.textContent = body;
+  const m = document.createElement("div");
+  m.className = "meta";
+  m.textContent = meta;
+  const b = document.createElement("div");
+  b.textContent = body;
+  div.appendChild(m);
+  div.appendChild(b);
   $("feed").prepend(div);
 }
 
@@ -258,11 +317,13 @@ function speakAloud(text) {
 }
 
 async function startListening() {
+  stopListening(true);
   $("btnStart").disabled = true;
   setStatus("connecting...");
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   ws = new WebSocket(`${proto}//${location.host}/ws`);
   ws.binaryType = "arraybuffer";
+  attachWsHandlers(ws);
 
   ws.onopen = async () => {
     try {
@@ -306,8 +367,24 @@ async function startListening() {
       stopListening();
     }
   };
+}
 
-  ws.onmessage = (ev) => {
+function stopListening(closeWs = true) {
+  if (presetTimer) { clearInterval(presetTimer); presetTimer = null; }
+  if (presetAudioSrc) { try { presetAudioSrc.stop(); } catch (e) {} presetAudioSrc = null; }
+  if (procNode) { try { procNode.disconnect(); } catch (e) {} procNode = null; }
+  if (audioCtx) { try { audioCtx.close(); } catch (e) {} audioCtx = null; }
+  if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
+  if (closeWs && ws) { try { ws.close(); } catch (e) {} }
+  ws = null;
+  $("meter").style.width = "0%";
+  $("btnStart").disabled = false;
+  $("btnStop").disabled = true;
+  if (closeWs) setStatus("stopped");
+}
+
+function attachWsHandlers(sock) {
+  sock.onmessage = (ev) => {
     const d = JSON.parse(ev.data);
     if (d.type === "reset_ok") {
       $("ticks").innerHTML = "";
@@ -333,7 +410,7 @@ async function startListening() {
       if (d.kind === "say") {
         appendFeed("say", `tick #${d.tick_count} (${(d.tick_count*0.2).toFixed(1)}s) | ${d.latency_ms} ms | <unused1>`, d.text);
         speakAloud(d.text);
-        if ($("chkAutoReset").checked) resetStream();
+        if ($("chkAutoReset").checked && !presetTimer) resetStream();
       } else if (d.kind === "delegate") {
         reqCounter += 1;
         $("toolReqId").value = "r" + reqCounter;
@@ -341,24 +418,105 @@ async function startListening() {
       }
     }
   };
-
-  ws.onclose = () => {
+  sock.onclose = () => {
     setStatus("disconnected");
     stopListening(false);
   };
 }
 
-function stopListening(closeWs = true) {
-  if (procNode) { try { procNode.disconnect(); } catch (e) {} procNode = null; }
-  if (audioCtx) { try { audioCtx.close(); } catch (e) {} audioCtx = null; }
-  if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
-  if (closeWs && ws) { try { ws.close(); } catch (e) {} }
-  ws = null;
-  $("meter").style.width = "0%";
-  $("btnStart").disabled = false;
-  $("btnStop").disabled = true;
-  if (closeWs) setStatus("stopped");
+async function runPreset(ex) {
+  stopListening(true);
+  $("ticks").innerHTML = "";
+  $("feed").innerHTML = "";
+  $("presetDesc").textContent = ex.desc;
+  setStatus("loading " + ex.id + "...");
+  $("btnStart").disabled = true;
+  $("btnStop").disabled = false;
+
+  const wavResp = await fetch(`/examples/${ex.id}.wav`);
+  const wavBuf = await wavResp.arrayBuffer();
+  // Parse 16-bit mono 16kHz PCM from standard 44-byte WAV (find 'data' chunk safely)
+  const view = new DataView(wavBuf);
+  let pos = 12;
+  let dataOffset = 44;
+  let dataLen = wavBuf.byteLength - 44;
+  while (pos + 8 <= wavBuf.byteLength) {
+    const id = String.fromCharCode(view.getUint8(pos), view.getUint8(pos+1), view.getUint8(pos+2), view.getUint8(pos+3));
+    const sz = view.getUint32(pos + 4, true);
+    if (id === "data") { dataOffset = pos + 8; dataLen = sz; break; }
+    pos += 8 + sz;
+  }
+  const pcm16 = new Int16Array(wavBuf, dataOffset, Math.floor(dataLen / 2));
+
+  // Decode for browser speaker playback
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  const decoded = await audioCtx.decodeAudioData(wavBuf.slice(0));
+
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  ws = new WebSocket(`${proto}//${location.host}/ws`);
+  ws.binaryType = "arraybuffer";
+  attachWsHandlers(ws);
+
+  ws.onopen = () => {
+    setStatus(`playing ${ex.id} (200ms)`, true);
+    appendFeed("tool", "PRESET", `${ex.label} — ${ex.desc}`);
+    presetAudioSrc = audioCtx.createBufferSource();
+    presetAudioSrc.buffer = decoded;
+    presetAudioSrc.connect(audioCtx.destination);
+    presetAudioSrc.start();
+
+    const bgByTick = {};
+    for (const b of (ex.bg || [])) {
+      (bgByTick[b.tick] = bgByTick[b.tick] || []).push(b);
+    }
+    const totalTicks = Math.ceil(pcm16.length / TICK_SAMPLES);
+    let t = 0;
+
+    const sendNext = () => {
+      if (!ws || ws.readyState !== WebSocket.OPEN || t >= totalTicks) {
+        if (presetTimer) { clearInterval(presetTimer); presetTimer = null; }
+        setStatus("preset done");
+        $("btnStart").disabled = false;
+        $("btnStop").disabled = true;
+        $("meter").style.width = "0%";
+        return;
+      }
+      if (bgByTick[t]) {
+        for (const b of bgByTick[t]) {
+          ws.send(JSON.stringify({ type: "inject_tool_response", request_id: b.request_id, result: b.result }));
+        }
+      }
+      const chunk = new Int16Array(TICK_SAMPLES);
+      const slice = pcm16.subarray(t * TICK_SAMPLES, (t + 1) * TICK_SAMPLES);
+      chunk.set(slice, 0);
+      let sumSq = 0;
+      for (let i = 0; i < slice.length; i++) { const f = slice[i] / 32768; sumSq += f * f; }
+      const rms = Math.sqrt(sumSq / Math.max(1, slice.length));
+      $("meter").style.width = Math.min(100, Math.round(rms * 450)) + "%";
+      ws.send(chunk.buffer);
+      t += 1;
+    };
+    sendNext();
+    presetTimer = setInterval(sendNext, 200);
+  };
 }
+
+async function loadPresets() {
+  try {
+    const resp = await fetch("/examples");
+    presetList = await resp.json();
+    const box = $("presets");
+    box.innerHTML = "";
+    for (const ex of presetList) {
+      const btn = document.createElement("button");
+      btn.className = "secondary";
+      btn.textContent = ex.label;
+      btn.onclick = () => runPreset(ex);
+      box.appendChild(btn);
+    }
+  } catch (e) {}
+}
+loadPresets();
 
 function resetStream() {
   reqCounter = 0;
@@ -401,6 +559,7 @@ $("toolText").addEventListener("keydown", (e) => { if (e.key === "Enter") inject
     max_containers=1,
     timeout=3600,
 )
+@modal.concurrent(max_inputs=8)
 class VoiceStreamServer:
     @modal.enter()
     def load_model(self) -> None:
@@ -574,8 +733,8 @@ class VoiceStreamServer:
     @modal.asgi_app()
     def web(self):
         import numpy as np
-        from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-        from fastapi.responses import HTMLResponse
+        from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+        from fastapi.responses import FileResponse, HTMLResponse
 
         from competition.audio_sft.stream_compiler import native_tool_response
 
@@ -584,6 +743,20 @@ class VoiceStreamServer:
         @api.get("/")
         async def index() -> HTMLResponse:
             return HTMLResponse(HTML_PAGE)
+
+        @api.get("/examples")
+        async def list_examples() -> list[dict[str, Any]]:
+            return [
+                {"id": v["id"], "label": v["label"], "desc": v["desc"], "bg": v["bg"]}
+                for v in PRESET_EXAMPLES.values()
+            ]
+
+        @api.get("/examples/{example_id}.wav")
+        async def get_example_wav(example_id: str) -> FileResponse:
+            item = PRESET_EXAMPLES.get(example_id)
+            if item is None or not Path(item["wav_path"]).is_file():
+                raise HTTPException(status_code=404, detail="Example WAV not found")
+            return FileResponse(item["wav_path"], media_type="audio/wav")
 
         @api.get("/health")
         async def health() -> dict[str, Any]:
