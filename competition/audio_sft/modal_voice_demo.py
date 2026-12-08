@@ -7,7 +7,6 @@ Or deploy with a persistent URL (scales to zero after 10 min idle):
 """
 
 # ruff: noqa: PLC0415, T201
-from __future__ import annotations
 
 import asyncio
 import json
