@@ -565,17 +565,43 @@ def train_v10_sft(
         warmup_out = "/mnt/data/halo_audio_v5/checkpoints/gemma4-12b-audio-v10-smoke-warmup"
         sft_out = "/mnt/data/halo_audio_v5/checkpoints/gemma4-12b-audio-v10-smoke-sft"
 
-    cmd_w = [
-        "python",
-        "scripts/training/sft.py",
-        V10_WARMUP_CONFIG,
-        f"--output_dir={warmup_out}",
-        "--overwrite_output_dir=true",
-    ]
-    if smoke:
-        cmd_w += ["--max_steps=4", "--save_steps=4", "--logging_steps=1"]
-    _run_cmd(cmd_w)
-    data_volume.commit()
+    if smoke or not (Path(warmup_out) / "checkpoint-80" / "adapter_config.json").is_file():
+        cmd_w = [
+            "python",
+            "scripts/training/sft.py",
+            V10_WARMUP_CONFIG,
+            f"--output_dir={warmup_out}",
+            "--overwrite_output_dir=true",
+        ]
+        if smoke:
+            cmd_w += ["--max_steps=4", "--save_steps=4", "--logging_steps=1"]
+        _run_cmd(cmd_w)
+        data_volume.commit()
+    else:
+        print(f"Reusing existing completed Stage 0 warmup at {warmup_out}", flush=True)
+
+    # Pre-validate every single record through build_stream_sequence before GPU training starts!
+    _run_cmd(
+        [
+            "python",
+            "-c",
+            (
+                "from transformers import AutoProcessor\n"
+                "from halo.data.audio_stream import build_stream_prefix_ids, build_stream_sequence, load_audio_stream_records, resolve_dpo_decision_ids\n"
+                "proc = AutoProcessor.from_pretrained('google/gemma-4-12B-it', revision='43c9d014b231474fa7212dbb48a762566c2b255d')\n"
+                "w_id, nl_id, s_id, _ = resolve_dpo_decision_ids(proc.tokenizer, wait_token='<unused0>', say_token='<unused1>')\n"
+                "recs = load_audio_stream_records(['/mnt/data/halo_audio_v5/train_sft.jsonl', '/mnt/data/halo_audio_v5/train_rl.jsonl'])\n"
+                "max_len = 0\n"
+                "for r in recs:\n"
+                "    if r.get('modality') == 'plain_text': continue\n"
+                "    pref = build_stream_prefix_ids(proc, r['system_prompt'], native=True, single_tool=True, tool_declarations=r.get('tool_declarations'), wait_token='<unused0>', say_token='<unused1>')\n"
+                "    seq = build_stream_sequence(r, proc.tokenizer, pref, w_id, nl_id, say_token_id=s_id)\n"
+                "    max_len = max(max_len, len(seq['input_ids']))\n"
+                "assert max_len <= 4096, f'max_len={max_len} > 4096'\n"
+                "print(f'Pre-validated {len(recs)} SFT+RL records cleanly! max_len={max_len}', flush=True)\n"
+            ),
+        ]
+    )
 
     cmd_s = [
         "python",

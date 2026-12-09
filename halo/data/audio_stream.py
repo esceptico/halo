@@ -537,7 +537,11 @@ def build_stream_sequence(
         action = str(event["action"]).strip()
         if is_native_fmt and action.startswith("<delegate>"):
             raise ValueError(f"Legacy tool call in native stream {record['clip_id']}.")
-        if stream_fmt == SINGLE_TOOL_STREAM_FORMAT and "call:cancel" in action:
+        if (
+            stream_fmt == SINGLE_TOOL_STREAM_FORMAT
+            and not record.get("tool_declarations")
+            and "call:cancel{" in action
+        ):
             raise ValueError(f"Forbidden call:cancel in single-tool stream {record['clip_id']}.")
         action_by_tick[tick_idx] = action
 

@@ -58,8 +58,9 @@ lora_target_modules:
 
 # --- Checkpointing & logging ---
 eval_strategy: "no"
-save_strategy: epoch
-save_total_limit: 1
+save_strategy: steps
+save_steps: 250
+save_total_limit: 2
 save_only_model: true
 output_dir: /mnt/data/halo_audio_v5/checkpoints/gemma4-12b-audio-v10-sft
 logging_steps: 10
