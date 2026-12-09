@@ -192,3 +192,18 @@ def test_codex_regression_fixes():
     loss_w.backward()
     assert pol_w.grad[0].item() == pytest.approx(-0.25 / 2.5, abs=1e-5)
 
+    # 5. Multiple native tool calls emitted on the same tick parse cleanly into distinct actions
+    from halo.data.audio_stream_rewards import parse_stream_actions
+
+    two_calls = (
+        '<|tool_call>call:track_order{order_id:<|"|>GG5<|"|>}<tool_call|>'
+        '<|tool_call>call:add_to_cart{product_id:<|"|>X1<|"|>,quantity:1}<tool_call|>'
+    )
+    parsed_multi = parse_stream_actions(two_calls, tick=10, wait_token="<unused0>", say_token="<unused1>")
+    assert len(parsed_multi) == 2
+    assert parsed_multi[0].tool_name == "track_order"
+    assert dict(parsed_multi[0].tool_args) == {"order_id": "GG5"}
+    assert parsed_multi[1].tool_name == "add_to_cart"
+    assert dict(parsed_multi[1].tool_args) == {"product_id": "X1", "quantity": "1"}
+
+

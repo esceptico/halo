@@ -25,6 +25,8 @@ V9_DPO_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v9-dpo.yaml"
 V10_WARMUP_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v10-warmup.yaml"
 V10_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v10-sft.yaml"
 V10_GRPO_CONFIG = "examples/grpo/gemma4/gemma4-12b-audio-stream-v10-grpo.yaml"
+V10B_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v10b-sft.yaml"
+V10B_GRPO_CONFIG = "examples/grpo/gemma4/gemma4-12b-audio-stream-v10b-grpo.yaml"
 PLAIN_ANCHORS_PATH = "/mnt/data/halo_audio_v4/plain_general_anchors.jsonl"
 
 app = modal.App("halo-audio-native")
@@ -665,6 +667,66 @@ def train_v10_grpo(
     return {"status": "ok", "output_dir": output_dir, "wall_s": round(time.time() - t0, 1)}
 
 
+@app.function(
+    image=halo_image,
+    gpu="H100",
+    memory=65536,
+    volumes={"/mnt/hf": hf_volume, "/mnt/data": data_volume},
+    secrets=[hf_secret],
+    timeout=14400,
+)
+def train_v10b_sft(
+    output_dir: str = "/mnt/data/halo_audio_v5b/checkpoints/gemma4-12b-audio-v10b-sft",
+    max_steps: int = -1,
+) -> dict[str, Any]:
+    """Run v10b noise-floor-invariant SFT continuation on top of v10-warmup + v10-sft."""
+    t0 = time.time()
+    Path("/tmp/hf_datasets").mkdir(parents=True, exist_ok=True)
+    Path("/tmp/halo_tmp").mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "python",
+        "scripts/training/sft.py",
+        V10B_SFT_CONFIG,
+        f"--output_dir={output_dir}",
+        "--overwrite_output_dir=true",
+    ]
+    if max_steps > 0:
+        cmd.append(f"--max_steps={max_steps}")
+    _run_cmd(cmd)
+    data_volume.commit()
+    return {"status": "ok", "output_dir": output_dir, "wall_s": round(time.time() - t0, 1)}
+
+
+@app.function(
+    image=halo_image,
+    gpu="H100",
+    memory=65536,
+    volumes={"/mnt/hf": hf_volume, "/mnt/data": data_volume},
+    secrets=[hf_secret],
+    timeout=21600,
+)
+def train_v10b_grpo(
+    output_dir: str = "/mnt/data/halo_audio_v5b/checkpoints/gemma4-12b-audio-v10b-grpo",
+    max_steps: int = -1,
+) -> dict[str, Any]:
+    """Run v10b native Halo on-policy Audio-Stream GRPO RL on top of v10b-sft (NO DPO!)."""
+    t0 = time.time()
+    Path("/tmp/hf_datasets").mkdir(parents=True, exist_ok=True)
+    Path("/tmp/halo_tmp").mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "python",
+        "scripts/training/grpo/audio_stream_grpo.py",
+        V10B_GRPO_CONFIG,
+        f"--output_dir={output_dir}",
+        "--overwrite_output_dir=true",
+    ]
+    if max_steps > 0:
+        cmd.append(f"--max_steps={max_steps}")
+    _run_cmd(cmd)
+    data_volume.commit()
+    return {"status": "ok", "output_dir": output_dir, "wall_s": round(time.time() - t0, 1)}
+
+
 @app.local_entrypoint()
 def main(
     action: str = "verify",
@@ -695,6 +757,16 @@ def main(
         if output_dir:
             grpo_kw["output_dir"] = output_dir
         print(train_v10_grpo.remote(**grpo_kw), flush=True)
+    elif action == "v10b_sft":
+        kw_s: dict[str, Any] = {"max_steps": max_steps}
+        if output_dir:
+            kw_s["output_dir"] = output_dir
+        print(train_v10b_sft.remote(**kw_s), flush=True)
+    elif action == "v10b_grpo":
+        kw_g: dict[str, Any] = {"max_steps": max_steps}
+        if output_dir:
+            kw_g["output_dir"] = output_dir
+        print(train_v10b_grpo.remote(**kw_g), flush=True)
     elif action == "sft":
         kwargs: dict[str, Any] = {
             "max_steps": max_steps,

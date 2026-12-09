@@ -1,8 +1,7 @@
-"""Live 200 ms streaming browser voice demo for native Halo Gemma 4 (`dpo_halo_v9b`) on Modal H100.
+"""Live 200 ms streaming browser voice demo for Halo Gemma-4 12B (`v10b-grpo`) on Modal H100.
 
-Deploy / serve temporarily:
-  modal serve competition/audio_sft/modal_voice_demo.py
-Or deploy with a persistent URL (scales to zero after 10 min idle):
+Trained via native Halo SFT + native Halo on-policy Audio-Stream GRPO RL (no DPO) on real human & natural duplex audio.
+Deploy with a persistent URL (scales to zero after 10 min idle):
   modal deploy competition/audio_sft/modal_voice_demo.py
 """
 
@@ -23,60 +22,125 @@ from competition.audio_sft.stream_compiler import GEMMA4_REVISION
 
 WAIT_TOKEN = "<unused0>"
 SAY_TOKEN = "<unused1>"
-V9B_ADAPTERS = [
-    "/mnt/data/halo_audio_v4/checkpoints/gemma4-12b-audio-v9b-warmup",
-    "/mnt/data/halo_audio_v4/checkpoints/gemma4-12b-audio-v9b-sft",
-    "/mnt/data/halo_audio_v4/checkpoints/gemma4-12b-audio-v9b-dpo",
+MODEL_TAG = "v10b_grpo"
+V10B_ADAPTERS = [
+    "/mnt/data/halo_audio_v5/checkpoints/gemma4-12b-audio-v10-warmup",
+    "/mnt/data/halo_audio_v5/checkpoints/gemma4-12b-audio-v10-sft",
+    "/mnt/data/halo_audio_v5b/checkpoints/gemma4-12b-audio-v10b-sft",
+    "/mnt/data/halo_audio_v5b/checkpoints/gemma4-12b-audio-v10b-grpo",
 ]
+
 DEFAULT_SYSTEM_PROMPT = (
-    "You are a real-time voice assistant. Hold silence with <wait> through incomplete speech and "
-    "unrelated chatter, including instructions to other people or devices. Speak with <say> and a "
-    "short answer only when invited, after any requested time or signal. Use delegate for background "
-    "work, including updates or cancellations in its query. Use current matching tool results, not old updates."
+    "Listen continuously. Emit <wait> during silence, ambient noise, pauses, side-talk, or while the user is still speaking. "
+    "Emit <say> followed by a concise natural answer when addressed and the user has finished a turn. "
+    "Call a declared tool only when needed, and use only matching live tool responses."
 )
 
+TRANSLATE_SYSTEM_TEMPLATE = (
+    "Listen continuously to English speech and translate it live into {lang}. "
+    "Emit <wait> during silence or incomplete phrases. "
+    "Emit <say> followed by the concise {lang} translation as soon as each clause or sentence is complete."
+)
+
+MODES: dict[str, dict[str, Any]] = {
+    "assistant": {
+        "label": "Voice Assistant",
+        "system_prompt": DEFAULT_SYSTEM_PROMPT,
+        "tool_declarations": None,
+    },
+    "translate_es": {
+        "label": "Live Translate (EN -> ES)",
+        "system_prompt": TRANSLATE_SYSTEM_TEMPLATE.format(lang="Spanish"),
+        "tool_declarations": [],
+    },
+    "translate_ru": {
+        "label": "Live Translate (EN -> RU)",
+        "system_prompt": TRANSLATE_SYSTEM_TEMPLATE.format(lang="Russian"),
+        "tool_declarations": [],
+    },
+    "translate_fr": {
+        "label": "Live Translate (EN -> FR)",
+        "system_prompt": TRANSLATE_SYSTEM_TEMPLATE.format(lang="French"),
+        "tool_declarations": [],
+    },
+}
+
+_ASSIGN_DEPT_TOOLS = [
+    '<|tool>declaration:assign_to_department{description:<|"|>Execute assign to department.<|"|>,parameters:{properties:{department:{description:<|"|>The department parameter.<|"|>,type:<|"|>STRING<|"|>},user_id:{description:<|"|>The user id parameter.<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>department<|"|>,<|"|>user_id<|"|>],type:<|"|>OBJECT<|"|>}}<tool|>',
+    '<|tool>declaration:add_venmo_payment_method{description:<|"|>Execute add venmo payment method.<|"|>,parameters:{properties:{details:{description:<|"|>The details parameter.<|"|>,type:<|"|>STRING<|"|>},payment_method_type:{description:<|"|>The payment method type parameter.<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>details<|"|>,<|"|>payment_method_type<|"|>],type:<|"|>OBJECT<|"|>}}<tool|>',
+    '<|tool>declaration:dataSorter_sortEntries{description:<|"|>Execute dataSorter sortEntries.<|"|>,parameters:{properties:{sortCriteria:{description:<|"|>The sortCriteria parameter.<|"|>,type:<|"|>ARRAY<|"|>}},required:[<|"|>sortCriteria<|"|>],type:<|"|>OBJECT<|"|>}}<tool|>',
+]
+
+# 100% real human & natural duplex held-out clips from halo_audio_v5 eval splits (zero robotic TTS!)
 PRESET_EXAMPLES: dict[str, dict[str, Any]] = {
-    "qa": {
-        "id": "qa",
-        "label": "Direct QA (3.6s)",
-        "desc": "Held-out eval_v1 QA: expects answer right after question ends (~2.6s).",
-        "wav_path": "/mnt/data/halo_audio_v1/wavs/eval_qa_000.wav",
+    "emilia_qa": {
+        "id": "emilia_qa",
+        "label": "Natural QA (9.2s)",
+        "desc": "EmiliaDuplex official held_out: asks if redwood trees change color in fall; answers right after speech (~4.4s) and stays silent through trailing silence.",
+        "wav_path": "/mnt/data/halo_audio_v5/wavs/emilia_eval/emilia_qa_eval_p0000.wav",
+        "mode": "assistant",
+        "tool_declarations": None,
         "bg": [],
     },
-    "timespeak": {
-        "id": "timespeak",
-        "label": "TimeSpeak Delay (8.0s)",
-        "desc": "Held-out eval_v1 delayed answer: holds silence through requested countdown, then speaks (~6.0s).",
-        "wav_path": "/mnt/data/halo_audio_v1/wavs/eval_ts_000.wav",
+    "perit_2turn": {
+        "id": "perit_2turn",
+        "label": "Real Human 2-Turn Call (27.4s)",
+        "desc": "Perit unseen speaker pair (Amanda_Heather): genuine human multi-turn phone dialogue with natural turn-taking.",
+        "wav_path": "/mnt/data/halo_audio_v5/wavs/perit_eval/perit_eval_08_p003.wav",
+        "mode": "assistant",
+        "tool_declarations": None,
         "bg": [],
     },
-    "cuespeak": {
-        "id": "cuespeak",
-        "label": "CueSpeak + Distractors (14.1s)",
-        "desc": "Held-out eval_v3 cue task: ignores distractors until the cue word, then speaks (~13.5s).",
-        "wav_path": "/mnt/data/halo_audio_v3/wavs/eval_v3_cuespeak_0001.wav",
+    "native_tool": {
+        "id": "native_tool",
+        "label": "Native Tool + Weave (14.4s)",
+        "desc": "EmiliaDuplex held_out native multi-tool: emits call:assign_to_department, receives live <|tool_response>, and weaves confirmation into speech.",
+        "wav_path": "/mnt/data/halo_audio_v5/wavs/tool_eval/emilia_tool_eval_0006.wav",
+        "mode": "assistant",
+        "tool_declarations": _ASSIGN_DEPT_TOOLS,
+        "bg": [
+            {
+                "tick": 50,
+                "raw_response": '<|tool_response>response:assign_to_department{department:<|"|>finance<|"|>,status:<|"|>assigned<|"|>,user_id:<|"|>JQA78Y<|"|>}<tool_response|>',
+                "display": "assign_to_department -> {user_id: JQA78Y, department: finance, status: assigned}",
+            }
+        ],
+    },
+    "translate_es": {
+        "id": "translate_es",
+        "label": "Live Translate EN->ES (10.4s)",
+        "desc": "Real human LibriSpeech test speaker streamed in Live Translate (EN -> ES) mode: emits incremental Spanish translations.",
+        "wav_path": "/mnt/data/halo_audio_v5/wavs/ls_eval/ls_neg_eval_0000.wav",
+        "mode": "translate_es",
+        "tool_declarations": [],
         "bg": [],
     },
-    "hard_neg": {
-        "id": "hard_neg",
-        "label": "Restraint: Real AMI Speech (5.7s)",
-        "desc": "Held-out eval_v3 real AMI meeting chatter: expects 100% silence (<unused0> on every tick).",
-        "wav_path": "/mnt/data/halo_audio_v3/wavs/eval_v3_real_ami_0002.wav",
+    "restraint_speech": {
+        "id": "restraint_speech",
+        "label": "Restraint: Real Speech + Silence (13.2s)",
+        "desc": "Real human LibriSpeech narration followed by silence: expects 0 false triggers across the entire clip.",
+        "wav_path": "/mnt/data/halo_audio_v5/wavs/ls_eval/ls_neg_eval_0001.wav",
+        "mode": "assistant",
+        "tool_declarations": None,
         "bg": [],
     },
-    "delegate_weave": {
-        "id": "delegate_weave",
-        "label": "Delegate + Tool Weave (7.6s)",
-        "desc": "Held-out eval_v3 flight lookup: emits call:delegate (~4.7s), weaves injected tool response (~6.7s) into speech.",
-        "wav_path": "/mnt/data/halo_audio_v3/wavs/eval_v3_delegate_bg_0000.wav",
-        "bg": [{"tick": 33, "request_id": "r1", "result": "Iberia six four two is delayed 35 minutes"}],
+    "silence_30s": {
+        "id": "silence_30s",
+        "label": "Open-Mic: 30s Pure Silence",
+        "desc": "150 ticks (30.0s) of pure digital silence: expects 0 false triggers (<unused0> on every tick).",
+        "wav_path": "/mnt/data/halo_audio_v5/wavs/open_mic/om_pure_sil_30s_00.wav",
+        "mode": "assistant",
+        "tool_declarations": None,
+        "bg": [],
     },
-    "cancel": {
-        "id": "cancel",
-        "label": "Delegate + Cancel (8.1s)",
-        "desc": "Held-out eval_v3 cancellation: dispatches lookup (~2.7s), cancels via call:delegate (~7.2s), ignores stale result.",
-        "wav_path": "/mnt/data/halo_audio_v3/wavs/eval_v3_delegate_bg_0001.wav",
-        "bg": [{"tick": 38, "request_id": "r1", "result": "Thursday evening: standup at 10 and no other meetings"}],
+    "room_noise_30s": {
+        "id": "room_noise_30s",
+        "label": "Open-Mic: 30s Room Noise",
+        "desc": "150 ticks (30.0s) of unseen ambient room noise: expects 0 false triggers (<unused0> on every tick).",
+        "wav_path": "/mnt/data/halo_audio_v5/wavs/open_mic/om_room_noise_30s_05.wav",
+        "mode": "assistant",
+        "tool_declarations": None,
+        "bg": [],
     },
 }
 
@@ -103,6 +167,8 @@ demo_image = (
             ".git/**",
             ".env",
             ".env.*",
+            ".audit",
+            ".audit/**",
             ".arden-tmp",
             ".arden-tmp/**",
             "checkpoints",
@@ -136,7 +202,7 @@ HTML_PAGE = r"""<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Halo Gemma-4 12B Live 200ms Voice Stream (v9b)</title>
+<title>Halo Gemma-4 12B Full-Duplex Voice Stream (v10b-grpo)</title>
 <style>
   :root {
     --bg: #0b0e14; --panel: #131823; --border: #232c3d; --text: #e6edf3;
@@ -145,13 +211,14 @@ HTML_PAGE = r"""<!doctype html>
   * { box-sizing: border-box; }
   body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
          background: var(--bg); color: var(--text); line-height: 1.45; }
-  .wrap { max-width: 960px; margin: 0 auto; padding: 20px; }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 20px; }
   h1 { font-size: 20px; margin: 0 0 4px; }
   .sub { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 14px; }
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-  button { background: #1f6feb; color: #fff; border: 0; border-radius: 8px; padding: 10px 16px;
-           font-size: 14px; font-weight: 600; cursor: pointer; }
+  button, select { background: #1f6feb; color: #fff; border: 0; border-radius: 8px; padding: 9px 14px;
+                   font-size: 13.5px; font-weight: 600; cursor: pointer; }
+  select { background: #21262d; border: 1px solid var(--border); color: var(--text); font-weight: 500; }
   button:disabled { opacity: 0.45; cursor: not-allowed; }
   button.stop { background: var(--red); }
   button.secondary { background: #21262d; border: 1px solid var(--border); color: var(--text); }
@@ -171,11 +238,11 @@ HTML_PAGE = r"""<!doctype html>
            border-radius: 8px; padding: 10px; min-height: 54px; max-height: 110px; overflow-y: auto; word-break: break-all; }
   .t-wait { color: #58667a; margin-right: 3px; }
   .t-say { color: #3fb950; font-weight: 700; margin: 0 4px; }
-  .t-del { color: #e3b341; font-weight: 700; margin: 0 4px; }
-  .feed { display: flex; flex-direction: column; gap: 8px; max-height: 300px; overflow-y: auto; }
+  .t-tool { color: #e3b341; font-weight: 700; margin: 0 4px; }
+  .feed { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow-y: auto; }
   .msg { padding: 10px 12px; border-radius: 8px; font-size: 14px; border: 1px solid var(--border); }
   .msg.say { background: #0f2419; border-color: #238636; }
-  .msg.delegate { background: #261e0c; border-color: #9e6a03; }
+  .msg.toolcall { background: #261e0c; border-color: #9e6a03; }
   .msg.tool { background: #0f1d30; border-color: #1f6feb; }
   .msg .meta { font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace; margin-bottom: 3px; }
   input[type=text] { background: #0d1117; border: 1px solid var(--border); color: var(--text); border-radius: 8px;
@@ -186,14 +253,20 @@ HTML_PAGE = r"""<!doctype html>
 </head>
 <body>
 <div class="wrap">
-  <h1>Halo Gemma-4 12B Continuous Audio Stream (dpo_halo_v9b)</h1>
-  <div class="sub">200 ms raw-audio ticks, orthogonal <code>&lt;unused0&gt;</code> wait / <code>&lt;unused1&gt;</code> say, single native <code>call:delegate</code>. Persistent incremental KV-cache on H100.</div>
+  <h1>Halo Gemma-4 12B Continuous Full-Duplex Audio (v10b-grpo)</h1>
+  <div class="sub">200 ms raw-audio ticks, native Halo SFT + on-policy Audio-Stream GRPO RL (no DPO), real-audio + noise-floor-invariant turn-taking, native multi-tool calling, live translation. Persistent 120s KV-cache on H100.</div>
 
   <div class="card">
     <div class="row">
       <button id="btnStart">Start Listening</button>
       <button id="btnStop" class="stop" disabled>Stop</button>
       <button id="btnReset" class="secondary">Reset Stream</button>
+      <select id="modeSelect" title="Live Mic Mode">
+        <option value="assistant">Mode: Voice Assistant</option>
+        <option value="translate_es">Mode: Live Translate (EN -&gt; ES)</option>
+        <option value="translate_ru">Mode: Live Translate (EN -&gt; RU)</option>
+        <option value="translate_fr">Mode: Live Translate (EN -&gt; FR)</option>
+      </select>
       <span id="status" class="badge">idle</span>
       <span id="clock" class="badge">0.0s | 0 ticks</span>
       <span id="lat" class="badge">lat: -</span>
@@ -207,12 +280,12 @@ HTML_PAGE = r"""<!doctype html>
     <div class="probs">
       <div class="pbox"><div class="lbl">Wait (&lt;unused0&gt;)</div><div class="val" id="pWait">-</div><div class="pbar"><div id="bWait" style="background:#58a6ff"></div></div></div>
       <div class="pbox"><div class="lbl">Speak (&lt;unused1&gt;)</div><div class="val" id="pSay">-</div><div class="pbar"><div id="bSay" style="background:#3fb950"></div></div></div>
-      <div class="pbox"><div class="lbl">Delegate (call:delegate)</div><div class="val" id="pCall">-</div><div class="pbar"><div id="bCall" style="background:#d29922"></div></div></div>
+      <div class="pbox"><div class="lbl">Tool Call (&lt;|tool_call&gt;)</div><div class="val" id="pCall">-</div><div class="pbar"><div id="bCall" style="background:#d29922"></div></div></div>
     </div>
   </div>
 
   <div class="card">
-    <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">Pre-defined Held-Out Examples (plays audio aloud + streams 200 ms ticks live on H100)</div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">Real-Audio Held-Out Examples (plays audio aloud + streams 200 ms ticks live on H100)</div>
     <div id="presets" class="row"></div>
     <div id="presetDesc" style="font-size:12px;color:var(--muted);margin-top:8px;"></div>
   </div>
@@ -223,7 +296,7 @@ HTML_PAGE = r"""<!doctype html>
   </div>
 
   <div class="card">
-    <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">Model Actions &amp; Tool Weaving</div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">Model Actions &amp; Live Tool Weaving</div>
     <div id="feed" class="feed"></div>
     <div class="row" style="margin-top:12px;">
       <input id="toolReqId" type="text" value="r1" style="flex:0 0 70px;min-width:60px;" title="Request ID" />
@@ -233,14 +306,12 @@ HTML_PAGE = r"""<!doctype html>
   </div>
 
   <div class="card">
-    <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Things to test with your voice</div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Live microphone checks</div>
     <ul class="tips">
-      <li><b>Direct QA:</b> "What is the capital of Japan?" (holds silence while you talk, answers right after)</li>
-      <li><b>TimeSpeak:</b> "Wait three seconds, then tell me what seven times eight is."</li>
-      <li><b>CueSpeak:</b> "Wait until I say go, then name a planet... table... coffee... go!"</li>
-      <li><b>Restraint (chatter):</b> "Hey Alex, pass me the notebook. Actually never mind, I found it."</li>
-      <li><b>Delegate + Weave:</b> "Look up the current stock price of Nvidia and tell me when you have it." Then inject a result above while staying quiet or talking.</li>
-      <li><b>Cancel:</b> "Actually, cancel that Nvidia lookup."</li>
+      <li><b>Open-mic silence:</b> Click Start Listening and stay completely silent for 30+ seconds. Expect 100% <code>·</code> (wait) ticks.</li>
+      <li><b>Direct QA:</b> Ask a natural question at normal room volume. Model holds silence while you talk, answers once after you finish, then stays silent.</li>
+      <li><b>Live translation:</b> Switch Mode to <i>Live Translate (EN -&gt; ES / RU / FR)</i> and speak naturally in English.</li>
+      <li><b>Delegate + tool weaving:</b> Ask it to look something up in the background, then inject a live <code>&lt;|tool_response&gt;</code> above.</li>
     </ul>
   </div>
 </div>
@@ -271,7 +342,7 @@ function appendTick(kind) {
   const el = document.createElement("span");
   if (kind === "wait") { el.className = "t-wait"; el.textContent = "·"; }
   else if (kind === "say") { el.className = "t-say"; el.textContent = "[SAY]"; }
-  else { el.className = "t-del"; el.textContent = "[DELEGATE]"; }
+  else { el.className = "t-tool"; el.textContent = "[TOOL]"; }
   $("ticks").appendChild(el);
   $("ticks").scrollTop = $("ticks").scrollHeight;
 }
@@ -326,6 +397,7 @@ async function startListening() {
   attachWsHandlers(ws);
 
   ws.onopen = async () => {
+    ws.send(JSON.stringify({ type: "configure", mode: $("modeSelect").value }));
     try {
       mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
@@ -338,7 +410,6 @@ async function startListening() {
       procNode.onaudioprocess = (ev) => {
         if (!ws || ws.readyState !== WebSocket.OPEN) return;
         const raw = ev.inputBuffer.getChannelData(0);
-        // Mic VU meter
         let sumSq = 0;
         for (let i = 0; i < raw.length; i++) sumSq += raw[i] * raw[i];
         const rms = Math.sqrt(sumSq / raw.length);
@@ -386,14 +457,14 @@ function stopListening(closeWs = true) {
 function attachWsHandlers(sock) {
   sock.onmessage = (ev) => {
     const d = JSON.parse(ev.data);
-    if (d.type === "reset_ok") {
+    if (d.type === "reset_ok" || d.type === "configured") {
       $("ticks").innerHTML = "";
       $("clock").textContent = "0.0s | 0 ticks";
-      appendFeed("tool", "SYSTEM", "Stream KV-cache reset.");
+      appendFeed("tool", "SYSTEM", d.type === "configured" ? `Mode set: ${d.mode}` : "Stream KV-cache reset.");
       return;
     }
     if (d.type === "tool_queued") {
-      appendFeed("tool", `TOOL RESPONSE (${d.request_id})`, d.result);
+      appendFeed("tool", `TOOL RESPONSE (${d.request_id || "live"})`, d.result);
       return;
     }
     if (d.type === "tick") {
@@ -411,10 +482,11 @@ function attachWsHandlers(sock) {
         appendFeed("say", `tick #${d.tick_count} (${(d.tick_count*0.2).toFixed(1)}s) | ${d.latency_ms} ms | <unused1>`, d.text);
         speakAloud(d.text);
         if ($("chkAutoReset").checked && !presetTimer) resetStream();
-      } else if (d.kind === "delegate") {
+      } else if (d.kind === "tool") {
         reqCounter += 1;
         $("toolReqId").value = "r" + reqCounter;
-        appendFeed("delegate", `tick #${d.tick_count} (${(d.tick_count*0.2).toFixed(1)}s) | ${d.latency_ms} ms | call:delegate`, d.query || d.raw_text);
+        const label = d.tool_name ? `call:${d.tool_name}` : "tool_call";
+        appendFeed("toolcall", `tick #${d.tick_count} (${(d.tick_count*0.2).toFixed(1)}s) | ${d.latency_ms} ms | ${label}`, d.display || d.raw_text);
       }
     }
   };
@@ -435,7 +507,6 @@ async function runPreset(ex) {
 
   const wavResp = await fetch(`/examples/${ex.id}.wav`);
   const wavBuf = await wavResp.arrayBuffer();
-  // Parse 16-bit mono 16kHz PCM from standard 44-byte WAV (find 'data' chunk safely)
   const view = new DataView(wavBuf);
   let pos = 12;
   let dataOffset = 44;
@@ -448,7 +519,6 @@ async function runPreset(ex) {
   }
   const pcm16 = new Int16Array(wavBuf, dataOffset, Math.floor(dataLen / 2));
 
-  // Decode for browser speaker playback
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
   const decoded = await audioCtx.decodeAudioData(wavBuf.slice(0));
 
@@ -458,6 +528,7 @@ async function runPreset(ex) {
   attachWsHandlers(ws);
 
   ws.onopen = () => {
+    ws.send(JSON.stringify({ type: "configure", mode: ex.mode || "assistant", preset_id: ex.id }));
     setStatus(`playing ${ex.id} (200ms)`, true);
     appendFeed("tool", "PRESET", `${ex.label} — ${ex.desc}`);
     presetAudioSrc = audioCtx.createBufferSource();
@@ -483,7 +554,11 @@ async function runPreset(ex) {
       }
       if (bgByTick[t]) {
         for (const b of bgByTick[t]) {
-          ws.send(JSON.stringify({ type: "inject_tool_response", request_id: b.request_id, result: b.result }));
+          if (b.raw_response) {
+            ws.send(JSON.stringify({ type: "inject_raw_tool_response", raw_response: b.raw_response, display: b.display || b.raw_response }));
+          } else {
+            ws.send(JSON.stringify({ type: "inject_tool_response", request_id: b.request_id, result: b.result }));
+          }
         }
       }
       const chunk = new Int16Array(TICK_SAMPLES);
@@ -522,7 +597,7 @@ function resetStream() {
   reqCounter = 0;
   $("toolReqId").value = "r1";
   if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: "reset" }));
+    ws.send(JSON.stringify({ type: "configure", mode: $("modeSelect").value }));
   } else {
     $("ticks").innerHTML = "";
     $("feed").innerHTML = "";
@@ -542,6 +617,7 @@ $("btnStart").onclick = startListening;
 $("btnStop").onclick = () => stopListening(true);
 $("btnReset").onclick = resetStream;
 $("btnInject").onclick = injectTool;
+$("modeSelect").onchange = () => { if (ws && ws.readyState === WebSocket.OPEN) resetStream(); };
 $("toolText").addEventListener("keydown", (e) => { if (e.key === "Enter") injectTool(); });
 </script>
 </body>
@@ -584,7 +660,7 @@ class VoiceStreamServer:
             device_map="cuda:0",
             attn_implementation="sdpa",
         )
-        for raw in V9B_ADAPTERS:
+        for raw in V10B_ADAPTERS:
             resolved = _resolve_adapter_dir(raw)
             print(f"[demo] Merging adapter: {resolved}", flush=True)
             self.model = PeftModel.from_pretrained(self.model, resolved).merge_and_unload()
@@ -596,46 +672,67 @@ class VoiceStreamServer:
         )
         raw_eos = self.model.generation_config.eos_token_id or tok.eos_token_id
         self.eos_ids = set(raw_eos) if isinstance(raw_eos, (list, tuple, set)) else {int(raw_eos)}
-        self.prefix_ids = build_stream_prefix_ids(
-            self.processor,
-            DEFAULT_SYSTEM_PROMPT,
-            native=True,
-            single_tool=True,
-            wait_token=WAIT_TOKEN,
-            say_token=SAY_TOKEN,
-        )
+        self._prefix_cache: dict[tuple[str, tuple[str, ...] | None], list[int]] = {}
+        self.build_stream_prefix_ids = build_stream_prefix_ids
         self.audio_token_id = AUDIO_TOKEN_ID
         self.audio_tokens_per_tick = AUDIO_TOKENS_PER_TICK
         self.gpu_lock = asyncio.Lock()
 
-        # Warm up kernels on 1 dummy 200ms silence tick
+        # Pre-cache default mode prefix and warm up CUDA kernels on 1 dummy 200ms silence tick
         dummy = np.zeros(3200, dtype=np.float32)
-        state = self._new_state()
+        state = self._new_state(mode="assistant")
         self._step_tick_sync(state, dummy)
-        print(f"[demo] Model + CUDA warmup ready in {time.monotonic() - t0:.1f}s", flush=True)
+        print(f"[demo] Model ({MODEL_TAG}) + CUDA warmup ready in {time.monotonic() - t0:.1f}s", flush=True)
 
-    def _new_state(self) -> dict[str, Any]:
+    def _get_prefix_ids(self, system_prompt: str, tool_declarations: list[str] | None) -> list[int]:
+        key = (system_prompt, tuple(tool_declarations) if tool_declarations is not None else None)
+        cached = self._prefix_cache.get(key)
+        if cached is None:
+            cached = self.build_stream_prefix_ids(
+                self.processor,
+                system_prompt,
+                native=True,
+                single_tool=True,
+                tool_declarations=tool_declarations,
+                wait_token=WAIT_TOKEN,
+                say_token=SAY_TOKEN,
+            )
+            self._prefix_cache[key] = cached
+        return cached
+
+    def _new_state(self, *, mode: str = "assistant", preset_id: str | None = None) -> dict[str, Any]:
+        mode_cfg = MODES.get(mode, MODES["assistant"])
+        sys_prompt = mode_cfg["system_prompt"]
+        tool_decls = mode_cfg["tool_declarations"]
+        if preset_id and preset_id in PRESET_EXAMPLES:
+            ex = PRESET_EXAMPLES[preset_id]
+            ex_mode = MODES.get(ex.get("mode", "assistant"), MODES["assistant"])
+            sys_prompt = ex_mode["system_prompt"]
+            tool_decls = ex.get("tool_declarations", ex_mode["tool_declarations"])
+        prefix_ids = self._get_prefix_ids(sys_prompt, tool_decls)
         return {
+            "mode": mode,
+            "prefix_ids": prefix_ids,
             "past_kv": None,
-            "pending_tokens": list(self.prefix_ids),
+            "pending_tokens": list(prefix_ids),
             "pending_bg": [],
             "tick_count": 0,
         }
 
-    def _step_tick_sync(self, state: dict[str, Any], pcm_f32: Any, max_new_tokens: int = 96) -> dict[str, Any]:
+    def _step_tick_sync(self, state: dict[str, Any], pcm_f32: Any, max_new_tokens: int = 128) -> dict[str, Any]:
         import torch
 
-        from competition.audio_sft.stream_eval_v6 import normalize_single_tool_action
+        from halo.data.audio_stream_rewards import parse_stream_actions
 
         t0 = time.monotonic()
         device = "cuda:0"
         fe = self.processor.feature_extractor
         tok = self.processor.tokenizer
 
-        # Auto-reset if context grows beyond 200 ticks (40 seconds) to keep latency crisp
-        if state["tick_count"] >= 200:
+        # Keep continuous 120s context (600 ticks) before resetting KV-cache
+        if state["tick_count"] >= 600:
             state["past_kv"] = None
-            state["pending_tokens"] = list(self.prefix_ids)
+            state["pending_tokens"] = list(state["prefix_ids"])
             state["tick_count"] = 0
 
         fe_out = fe([pcm_f32], sampling_rate=16_000, return_tensors="pt")
@@ -703,23 +800,29 @@ class VoiceStreamServer:
             state["pending_tokens"] = [stop_tok] if stop_tok is not None else [gen_ids[-1], self.nl_id]
 
         raw_text = tok.decode(gen_ids, skip_special_tokens=False)
-        norm_in = raw_text
-        if norm_in.startswith(SAY_TOKEN):
-            norm_in = "<say> " + norm_in[len(SAY_TOKEN) :].lstrip()
-        norm = normalize_single_tool_action(norm_in)
+        parsed = parse_stream_actions(
+            raw_text, tick=state["tick_count"] - 1, wait_token=WAIT_TOKEN, say_token=SAY_TOKEN
+        )
         latency_ms = round((time.monotonic() - t0) * 1000, 1)
 
-        if norm.startswith("<delegate> "):
+        tool_items = [p for p in parsed if p.kind == "tool"]
+        if tool_items:
+            first_tool = tool_items[0]
+            disp = "; ".join(f"{t.tool_name}({dict(t.tool_args)})" for t in tool_items)
             return {
                 "type": "tick",
-                "kind": "delegate",
-                "query": norm.removeprefix("<delegate> ").strip(),
+                "kind": "tool",
+                "tool_name": first_tool.tool_name,
+                "tool_args": dict(first_tool.tool_args),
+                "display": disp,
                 "raw_text": raw_text,
                 "tick_count": state["tick_count"],
                 "latency_ms": latency_ms,
                 "probs": probs,
             }
-        clean_say = norm.removeprefix("<say>").strip() if norm.startswith("<say>") else raw_text.removeprefix(SAY_TOKEN).strip()
+
+        say_items = [p for p in parsed if p.kind == "say"]
+        clean_say = say_items[0].text if say_items else raw_text.removeprefix(SAY_TOKEN).strip()
         return {
             "type": "tick",
             "kind": "say",
@@ -738,7 +841,7 @@ class VoiceStreamServer:
 
         from competition.audio_sft.stream_compiler import native_tool_response
 
-        api = FastAPI(title="Halo Gemma-4 12B Voice Stream Demo")
+        api = FastAPI(title="Halo Gemma-4 12B Voice Stream Demo (v10b-grpo)")
 
         @api.get("/")
         async def index() -> HTMLResponse:
@@ -747,7 +850,13 @@ class VoiceStreamServer:
         @api.get("/examples")
         async def list_examples() -> list[dict[str, Any]]:
             return [
-                {"id": v["id"], "label": v["label"], "desc": v["desc"], "bg": v["bg"]}
+                {
+                    "id": v["id"],
+                    "label": v["label"],
+                    "desc": v["desc"],
+                    "mode": v.get("mode", "assistant"),
+                    "bg": v["bg"],
+                }
                 for v in PRESET_EXAMPLES.values()
             ]
 
@@ -762,16 +871,18 @@ class VoiceStreamServer:
         async def health() -> dict[str, Any]:
             return {
                 "status": "ok",
-                "model": "dpo_halo_v9b",
+                "model": MODEL_TAG,
                 "wait_token": WAIT_TOKEN,
                 "say_token": SAY_TOKEN,
                 "tick_ms": 200,
+                "modes": list(MODES.keys()),
+                "n_presets": len(PRESET_EXAMPLES),
             }
 
         @api.websocket("/ws")
         async def ws_endpoint(ws: WebSocket) -> None:
             await ws.accept()
-            state = self._new_state()
+            state = self._new_state(mode="assistant")
             try:
                 while True:
                     msg = await ws.receive()
@@ -781,8 +892,19 @@ class VoiceStreamServer:
                         payload = json.loads(msg["text"])
                         ptype = payload.get("type")
                         if ptype == "reset":
-                            state = self._new_state()
+                            state = self._new_state(mode=state["mode"])
                             await ws.send_json({"type": "reset_ok"})
+                        elif ptype == "configure":
+                            req_mode = str(payload.get("mode", "assistant"))
+                            preset_id = payload.get("preset_id")
+                            state = self._new_state(mode=req_mode, preset_id=preset_id)
+                            await ws.send_json({"type": "configured", "mode": req_mode})
+                        elif ptype == "inject_raw_tool_response":
+                            raw_resp = str(payload.get("raw_response", "")).strip()
+                            disp = str(payload.get("display", raw_resp)).strip()
+                            if raw_resp:
+                                state["pending_bg"].append(raw_resp)
+                                await ws.send_json({"type": "tool_queued", "request_id": "native", "result": disp})
                         elif ptype == "inject_tool_response":
                             req_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("request_id", "r1"))) or "r1"
                             res_text = str(payload.get("result", "")).replace("<", "").replace("\n", " ").strip()

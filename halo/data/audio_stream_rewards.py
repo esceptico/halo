@@ -41,6 +41,7 @@ _STOPWORDS = frozenset(
     }
 )
 _CALL_RE = re.compile(r"^<\|tool_call>call:([A-Za-z0-9_]+)\{(.*)\}<tool_call\|>$", re.S)
+_CALL_BLOCK_RE = re.compile(r"<\|tool_call>call:([A-Za-z0-9_]+)\{(.*?)\}<tool_call\|>", re.S)
 _ARG_PAIR_RE = re.compile(r"([A-Za-z0-9_]+)\s*:\s*(?:<\|\"\|>(.*?)<\|\"\|>|([^,}]+))")
 
 
@@ -60,6 +61,65 @@ def _norm_words(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", re.sub(r"(?<=\d),(?=\d)", "", text.lower()))
 
 
+def _parse_single_call_block(
+    match: re.Match[str],
+    *,
+    tick: int,
+    t_s: float,
+) -> ParsedStreamAction:
+    tool_name = match.group(1)
+    raw_args = match.group(2)
+    pairs: list[tuple[str, str]] = []
+    for m in _ARG_PAIR_RE.finditer(raw_args):
+        key = m.group(1).strip()
+        val = (m.group(2) if m.group(2) is not None else m.group(3) or "").strip()
+        pairs.append((key, val))
+    return ParsedStreamAction(
+        tick=tick,
+        t_s=t_s,
+        kind="tool",
+        text=match.group(0),
+        tool_name=tool_name,
+        tool_args=tuple(sorted(pairs)),
+    )
+
+
+def parse_stream_actions(
+    raw_text: str,
+    *,
+    tick: int,
+    wait_token: str = STREAM_WAIT_TOKEN,
+    say_token: str = STREAM_SAY_TOKEN,
+    tick_ms: int = 200,
+) -> list[ParsedStreamAction]:
+    """Parse one decoded tick emission into ``[]`` (wait) or 1+ :class:`ParsedStreamAction` items.
+
+    Supports multiple native ``<|tool_call>call:...<tool_call|>`` blocks emitted on the same tick.
+    """
+    cleaned = raw_text.strip()
+    t_s = round((tick + 1) * (tick_ms / 1000.0), 4)
+    if not cleaned:
+        return [ParsedStreamAction(tick=tick, t_s=t_s, kind="invalid", text=raw_text)]
+    if cleaned in (wait_token, STREAM_WAIT_TOKEN, "<wait>"):
+        return []
+    if cleaned.startswith(say_token):
+        body = cleaned[len(say_token) :].strip()
+        if not body or "<|tool_call>" in body or "<unused" in body or "<say>" in body:
+            return [ParsedStreamAction(tick=tick, t_s=t_s, kind="invalid", text=cleaned)]
+        return [ParsedStreamAction(tick=tick, t_s=t_s, kind="say", text=body)]
+    if cleaned.startswith(STREAM_SAY_TOKEN):
+        body = cleaned[len(STREAM_SAY_TOKEN) :].strip()
+        if not body or "<|tool_call>" in body or "<unused" in body:
+            return [ParsedStreamAction(tick=tick, t_s=t_s, kind="invalid", text=cleaned)]
+        return [ParsedStreamAction(tick=tick, t_s=t_s, kind="say", text=body)]
+    if cleaned.startswith(CALL_OPEN) and cleaned.endswith(CALL_CLOSE):
+        matches = list(_CALL_BLOCK_RE.finditer(cleaned))
+        if matches and "".join(m.group(0) for m in matches).replace(" ", "") == cleaned.replace(" ", ""):
+            return [_parse_single_call_block(m, tick=tick, t_s=t_s) for m in matches]
+        return [ParsedStreamAction(tick=tick, t_s=t_s, kind="invalid", text=cleaned)]
+    return [ParsedStreamAction(tick=tick, t_s=t_s, kind="invalid", text=cleaned)]
+
+
 def parse_stream_action(
     raw_text: str,
     *,
@@ -69,42 +129,8 @@ def parse_stream_action(
     tick_ms: int = 200,
 ) -> ParsedStreamAction | None:
     """Parse one decoded tick emission into ``None`` (wait) or a :class:`ParsedStreamAction`."""
-    cleaned = raw_text.strip()
-    t_s = round((tick + 1) * (tick_ms / 1000.0), 4)
-    if not cleaned:
-        return ParsedStreamAction(tick=tick, t_s=t_s, kind="invalid", text=raw_text)
-    if cleaned in (wait_token, STREAM_WAIT_TOKEN, "<wait>"):
-        return None
-    if cleaned.startswith(say_token):
-        body = cleaned[len(say_token) :].strip()
-        if not body or "<|tool_call>" in body or "<unused" in body or "<say>" in body:
-            return ParsedStreamAction(tick=tick, t_s=t_s, kind="invalid", text=cleaned)
-        return ParsedStreamAction(tick=tick, t_s=t_s, kind="say", text=body)
-    if cleaned.startswith(STREAM_SAY_TOKEN):
-        body = cleaned[len(STREAM_SAY_TOKEN) :].strip()
-        if not body or "<|tool_call>" in body or "<unused" in body:
-            return ParsedStreamAction(tick=tick, t_s=t_s, kind="invalid", text=cleaned)
-        return ParsedStreamAction(tick=tick, t_s=t_s, kind="say", text=body)
-    if cleaned.startswith(CALL_OPEN) and cleaned.endswith(CALL_CLOSE):
-        match = _CALL_RE.match(cleaned)
-        if not match:
-            return ParsedStreamAction(tick=tick, t_s=t_s, kind="invalid", text=cleaned)
-        tool_name = match.group(1)
-        raw_args = match.group(2)
-        pairs: list[tuple[str, str]] = []
-        for m in _ARG_PAIR_RE.finditer(raw_args):
-            key = m.group(1).strip()
-            val = (m.group(2) if m.group(2) is not None else m.group(3) or "").strip()
-            pairs.append((key, val))
-        return ParsedStreamAction(
-            tick=tick,
-            t_s=t_s,
-            kind="tool",
-            text=cleaned,
-            tool_name=tool_name,
-            tool_args=tuple(sorted(pairs)),
-        )
-    return ParsedStreamAction(tick=tick, t_s=t_s, kind="invalid", text=cleaned)
+    items = parse_stream_actions(raw_text, tick=tick, wait_token=wait_token, say_token=say_token, tick_ms=tick_ms)
+    return items[0] if items else None
 
 
 def _content_f1(pred_text: str, ref_text: str) -> float:

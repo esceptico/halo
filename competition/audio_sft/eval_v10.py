@@ -190,7 +190,7 @@ def _rollout_full_trace(
     tool_declarations: list[str] | None = None,
     bg_by_tick: dict[int, list[str]] | None = None,
     dynamic_tool_executor: Any = None,
-    max_new_tokens: int = 80,
+    max_new_tokens: int = 128,
     reset_every_ticks: int = 650,
 ) -> list[dict[str, Any]]:
     """Run COMPLETE incremental KV-cache 200 ms rollout (never stops at first <say>; handles >40s streams!)."""
@@ -203,7 +203,7 @@ def _rollout_full_trace(
         build_stream_prefix_ids,
         resolve_dpo_decision_ids,
     )
-    from halo.data.audio_stream_rewards import parse_stream_action
+    from halo.data.audio_stream_rewards import parse_stream_actions
 
     device = next(model.parameters()).device
     fe = processor.feature_extractor
@@ -302,8 +302,8 @@ def _rollout_full_trace(
             pending_tokens = [stop_tok] if stop_tok is not None else [gen_ids[-1], nl_id]
 
             raw_text = tok.decode(gen_ids, skip_special_tokens=False)
-            parsed = parse_stream_action(raw_text, tick=t_idx, wait_token=WAIT_TOKEN, say_token=SAY_TOKEN)
-            if parsed is not None:
+            parsed_items = parse_stream_actions(raw_text, tick=t_idx, wait_token=WAIT_TOKEN, say_token=SAY_TOKEN)
+            for parsed in parsed_items:
                 act_d = {
                     "tick": t_idx,
                     "t_s": parsed.t_s,
@@ -311,7 +311,7 @@ def _rollout_full_trace(
                     "text": parsed.text,
                     "tool_name": parsed.tool_name,
                     "tool_args": dict(parsed.tool_args),
-                    "raw": raw_text,
+                    "raw": parsed.text,
                 }
                 actions.append(act_d)
                 if parsed.kind == "tool":
@@ -346,7 +346,7 @@ def _score_stream_manifest(
 ) -> dict[str, Any]:
     """Run complete-trace evaluation on any halo_audio_v5 JSONL eval manifest."""
     from halo.data.audio_stream import stream_event_tick
-    from halo.data.audio_stream_rewards import parse_stream_action, score_audio_stream_rollout
+    from halo.data.audio_stream_rewards import ParsedStreamAction, score_audio_stream_rollout
 
     rows = [json.loads(line) for line in manifest_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     per_clip: list[dict[str, Any]] = []
@@ -367,10 +367,16 @@ def _score_stream_manifest(
             bg_by_tick=bg_by_tick,
         )
         parsed_actions = [
-            parse_stream_action(a["raw"], tick=a["tick"], wait_token=WAIT_TOKEN, say_token=SAY_TOKEN)
+            ParsedStreamAction(
+                tick=int(a["tick"]),
+                t_s=float(a["t_s"]),
+                kind=str(a["kind"]),
+                text=str(a["text"]),
+                tool_name=a.get("tool_name"),
+                tool_args=tuple(sorted((str(k), str(v)) for k, v in (a.get("tool_args") or {}).items())),
+            )
             for a in actions
         ]
-        parsed_actions = [p for p in parsed_actions if p is not None]
         reward, r_metrics = score_audio_stream_rollout(rec, parsed_actions, wait_token=WAIT_TOKEN, say_token=SAY_TOKEN)
 
         expected = rec.get("events", [])
@@ -444,7 +450,9 @@ def _eval_fdb_v3(model: Any, processor: Any) -> dict[str, Any]:
     from halo.data.audio_stream import format_gemma_tool_declaration, format_gemma_tool_response
 
     fdb3_dir = PUBLIC_BENCH_ROOT / "fdb_v3"
-    ex_wavs = sorted(fdb3_dir.rglob("input.wav"))
+    ex_wavs = sorted(
+        p for p in fdb3_dir.rglob("input.wav") if "__MACOSX" not in p.parts and not p.name.startswith("._")
+    )
     tool_decls = [format_gemma_tool_declaration(n, d, pr, rq) for n, d, pr, rq in FDB_V3_TOOL_SPECS]
 
     # Clean mock executor matching official mock_apis.py
@@ -607,7 +615,9 @@ def _eval_fdb_v1_v15(model: Any, processor: Any, per_split: int = 20) -> dict[st
     ]
     results: dict[str, Any] = {}
     for rel, expect_restraint in splits:
-        wavs = sorted((base / rel).rglob("*.wav"))[:per_split]
+        wavs = sorted(
+            p for p in (base / rel).rglob("input.wav") if "__MACOSX" not in p.parts and not p.name.startswith("._")
+        )[:per_split]
         ok = 0
         ft = 0
         resp = 0
@@ -636,6 +646,62 @@ def _eval_fdb_v1_v15(model: Any, processor: Any, per_split: int = 20) -> dict[st
         }
         print(f"  [FDB {rel}] pass={results[rel]['pass_rate']*100:.1f}% (n={len(wavs)})", flush=True)
     return results
+
+
+def _eval_floor_sweep(model: Any, processor: Any, data_root: Path) -> dict[str, Any]:
+    """Causal noise-floor invariance sweep: replay 12 held-out positives at 4 unseen room-noise floor levels."""
+    import numpy as np
+
+    emilia_rows = [json.loads(line) for line in (data_root / "eval_emilia.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    qa_pos = [r for r in emilia_rows if r.get("slice") == "emilia_qa" and r.get("events")][:6]
+    tool_pos = [r for r in emilia_rows if r.get("slice") == "native_tool_use" and r.get("sub_slice") == "emilia_frontend_tool"][:6]
+    chosen = qa_pos + tool_pos
+
+    tones_npz = np.load(data_root / "eval_tones.npz")
+    eval_tones = [tones_npz[k].astype(np.float32) for k in sorted(tones_npz.files)]
+    rng = np.random.default_rng(1042)
+
+    levels = [0.0, 0.0005, 0.002, 0.006]
+    out: dict[str, Any] = {}
+    for rms_lvl in levels:
+        acted = 0
+        tool_ok = 0
+        tool_n = 0
+        for idx, rec in enumerate(chosen):
+            pcm = _read_wav_f32(Path(rec["wav_path"]))
+            if rms_lvl > 0.0:
+                bed = eval_tones[idx % len(eval_tones)]
+                if len(bed) < len(pcm):
+                    bed = np.tile(bed, int(math.ceil(len(pcm) / len(bed))))
+                bed = bed[: len(pcm)]
+                b_rms = float(np.sqrt(np.mean(bed**2)))
+                if b_rms > 1e-7:
+                    bed = bed * (rms_lvl / b_rms)
+                else:
+                    bed = rng.normal(0.0, rms_lvl, size=len(pcm)).astype(np.float32)
+                pcm = np.clip(pcm + bed, -0.99, 0.99).astype(np.float32)
+            acts = _rollout_full_trace(
+                model,
+                processor,
+                pcm,
+                system_prompt=rec["system_prompt"],
+                tool_declarations=rec.get("tool_declarations"),
+            )
+            valid = [a for a in acts if a["kind"] in ("say", "tool")]
+            if valid:
+                acted += 1
+            if rec.get("sub_slice") == "emilia_frontend_tool":
+                tool_n += 1
+                if any(a["kind"] == "tool" for a in valid):
+                    tool_ok += 1
+        key = f"rms_{rms_lvl:.4f}"
+        out[key] = {
+            "n": len(chosen),
+            "action_rate": round(acted / max(1, len(chosen)), 4),
+            "tool_call_rate": round(tool_ok / max(1, tool_n), 4),
+        }
+        print(f"  [FloorSweep {key}] action_rate={out[key]['action_rate']*100:.1f}%, tool_call_rate={out[key]['tool_call_rate']*100:.1f}%", flush=True)
+    return out
 
 
 def _eval_core_audio_benchmarks(model: Any, processor: Any) -> dict[str, Any]:
@@ -832,7 +898,7 @@ def _eval_core_audio_benchmarks(model: Any, processor: Any) -> dict[str, Any]:
 def run_eval(
     tag: str,
     adapters: str = "",
-    suites: str = "open_mic,perit,emilia,fdb_v3,fdb_v1_v15,core_audio,general",
+    suites: str = "open_mic,perit,emilia,fdb_v3,fdb_v1_v15,floor_sweep,core_audio,general",
 ) -> dict[str, Any]:
     """Run requested stratified eval suites on Base Gemma 4 12B or fine-tuned adapter stack."""
     from competition.audio_sft.general_check import build_general_probe_items, score_general_responses
@@ -844,25 +910,42 @@ def run_eval(
 
     report: dict[str, Any] = {"tag": tag, "adapters": adapter_list, "suites": {}}
     data_root = Path("/mnt/data/halo_audio_v5")
+    EVAL_OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out_file = EVAL_OUT_ROOT / f"{tag}_report.json"
+
+    def _checkpoint_report() -> None:
+        report["wall_s"] = round(time.monotonic() - t0, 1)
+        out_file.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        data_volume.commit()
 
     if "open_mic" in suite_set:
         print(f"\n=== [{tag}] Suite 1: Open-Mic Stress Suite ===", flush=True)
         report["suites"]["open_mic"] = _score_stream_manifest(model, processor, data_root / "eval_open_mic.jsonl")
+        _checkpoint_report()
     if "perit" in suite_set:
         print(f"\n=== [{tag}] Suite 2: Perit Unseen Speakers (Amanda_Heather) ===", flush=True)
         report["suites"]["perit"] = _score_stream_manifest(model, processor, data_root / "eval_perit.jsonl")
+        _checkpoint_report()
     if "emilia" in suite_set:
         print(f"\n=== [{tag}] Suite 3: EmiliaDuplex Official Held-Out (EN) ===", flush=True)
         report["suites"]["emilia"] = _score_stream_manifest(model, processor, data_root / "eval_emilia.jsonl")
+        _checkpoint_report()
     if "fdb_v3" in suite_set:
         print(f"\n=== [{tag}] Suite 4: Full-Duplex-Bench-v3 (100 real-human tool clips) ===", flush=True)
         report["suites"]["fdb_v3"] = _eval_fdb_v3(model, processor)
+        _checkpoint_report()
     if "fdb_v1_v15" in suite_set:
         print(f"\n=== [{tag}] Suite 5: Full-Duplex-Bench v1.0 & v1.5 (120 stratified clips) ===", flush=True)
         report["suites"]["fdb_v1_v15"] = _eval_fdb_v1_v15(model, processor)
+        _checkpoint_report()
+    if "floor_sweep" in suite_set:
+        print(f"\n=== [{tag}] Suite 5b: Noise-Floor Invariance Sweep (4 unseen room-tone levels) ===", flush=True)
+        report["suites"]["floor_sweep"] = _eval_floor_sweep(model, processor, data_root)
+        _checkpoint_report()
     if "core_audio" in suite_set:
         print(f"\n=== [{tag}] Suite 6: Core Audio (BigBench Audio, VoiceBench, AudioMC) ===", flush=True)
         report["suites"]["core_audio"] = _eval_core_audio_benchmarks(model, processor)
+        _checkpoint_report()
     if "general" in suite_set:
         import torch
 
@@ -878,12 +961,9 @@ def run_eval(
             gen = out[0, enc["input_ids"].shape[1] :]
             preds[item.item_id] = processor.tokenizer.decode(gen, skip_special_tokens=False).replace("<turn|>", "").strip()
         report["suites"]["general"] = score_general_responses(preds)
+        _checkpoint_report()
 
-    report["wall_s"] = round(time.monotonic() - t0, 1)
-    EVAL_OUT_ROOT.mkdir(parents=True, exist_ok=True)
-    out_file = EVAL_OUT_ROOT / f"{tag}_report.json"
-    out_file.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-    data_volume.commit()
+    _checkpoint_report()
     print(f"\nSaved full eval_v10 report to {out_file} in {report['wall_s']}s", flush=True)
 
     # Return compact summary (without verbose per_clip arrays)
@@ -924,7 +1004,7 @@ def paired_bootstrap_delta(a_scores: list[float], b_scores: list[float], n_boot:
 def main(
     tag: str = "v10_eval",
     adapters: str = "",
-    suites: str = "open_mic,perit,emilia,fdb_v3,fdb_v1_v15,core_audio,general",
+    suites: str = "open_mic,perit,emilia,fdb_v3,fdb_v1_v15,floor_sweep,core_audio,general",
 ) -> None:
     res = run_eval.remote(tag=tag, adapters=adapters, suites=suites)
     print(json.dumps(res, indent=2))

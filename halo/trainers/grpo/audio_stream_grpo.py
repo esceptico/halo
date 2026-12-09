@@ -30,7 +30,7 @@ from halo.data.audio_stream import (
 )
 from halo.data.audio_stream_rewards import (
     ParsedStreamAction,
-    parse_stream_action,
+    parse_stream_actions,
     score_audio_stream_rollout,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, token_logprobs
@@ -523,13 +523,12 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
             pending_out.extend([gen_ids[-1], self._nl_id])
 
         raw_text = tok.decode(gen_ids, skip_special_tokens=False)
-        parsed = parse_stream_action(
+        for parsed in parse_stream_actions(
             raw_text,
             tick=tick_idx,
             wait_token=self.wait_token,
             say_token=self.say_token,
-        )
-        if parsed is not None:
+        ):
             actions.append(parsed)
             if parsed.kind == "tool":
                 emitted_tools.append(parsed)
