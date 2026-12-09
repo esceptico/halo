@@ -21,29 +21,31 @@ DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions"
 OPENROUTER_MODEL = "~typesafe/jev-latest"
 
 
-def _judge_yes_no(prompt: str, criteria: list[tuple[str, str]], api_key: str) -> dict[str, bool]:
+def _judge_yes_no(state: dict[str, Any], criteria: list[tuple[str, str]], api_key: str) -> dict[str, bool]:
     payload = {
         "model": OPENROUTER_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-        "criteria": [{"name": n, "description": d} for n, d in criteria],
+        "state": state,
+        "questions": {n: {"type": "noul", "instructions": d} for n, d in criteria},
     }
     req = urllib.request.Request(
         DECISIONS_URL,
-        data=json.dumps(payload).encode("utf-8"),
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
+            "Accept": "application/json",
         },
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=45) as resp:
         data = json.loads(resp.read().decode("utf-8"))
+    answers = data.get("answers", {})
     out: dict[str, bool] = {}
-    for item in data.get("decisions", []):
-        name = item.get("name")
-        p_yes = float(item.get("probabilities", {}).get("yes", 0.0))
-        if name:
-            out[name] = p_yes >= 0.5
+    for name, _ in criteria:
+        ans = answers.get(name, {})
+        if not isinstance(ans, dict) or "noul" not in ans:
+            raise RuntimeError(f"Invalid Decisions response for {name}: {data}")
+        out[name] = float(ans["noul"]) >= 0.5
     return out
 
 
@@ -63,31 +65,27 @@ def judge_report(report_path: Path, *, max_workers: int = 8) -> dict[str, Any]:
         def _score_fdb_clip(clip: dict[str, Any]) -> tuple[str, bool, bool]:
             if not clip.get("exact_names"):
                 return clip["id"], False, False
-            prompt = (
-                "Compare expected_tool_calls vs predicted_tools for a spoken user request.\n"
-                f"expected_tool_calls: {json.dumps(clip['expected_tools'])}\n"
-                f"predicted_tools: {json.dumps(clip['predicted_tools'])}\n"
-                f"spoken_replies: {json.dumps(clip.get('spoken_replies', []))}"
+            state = {
+                "expected_tool_calls": clip["expected_tools"],
+                "predicted_tools": clip["predicted_tools"],
+                "spoken_replies": clip.get("spoken_replies", []),
+            }
+            verdict = _judge_yes_no(
+                state,
+                [
+                    (
+                        "args_correct",
+                        "Do ALL predicted_tools have semantically equivalent arguments to expected_tool_calls "
+                        "(ignoring trivial formatting/casing/punctuation differences, rejecting wrong IDs, cities, dates, or numbers)?",
+                    ),
+                    (
+                        "response_helpful",
+                        "Is at least one entry in spoken_replies concise, natural, and faithful to the requested task?",
+                    ),
+                ],
+                api_key,
             )
-            try:
-                verdict = _judge_yes_no(
-                    prompt,
-                    [
-                        (
-                            "args_correct",
-                            "Do ALL predicted tool calls have semantically equivalent arguments to expected_tool_calls "
-                            "(ignoring trivial formatting/casing/punctuation differences, rejecting wrong IDs, cities, dates, or numbers)?",
-                        ),
-                        (
-                            "response_helpful",
-                            "Is at least one spoken reply concise, natural, and faithful to the requested task?",
-                        ),
-                    ],
-                    api_key,
-                )
-                return clip["id"], bool(verdict.get("args_correct", False)), bool(verdict.get("response_helpful", False))
-            except Exception:
-                return clip["id"], bool(clip.get("strict_pass", False)), bool(clip.get("spoken_replies"))
+            return clip["id"], bool(verdict["args_correct"]), bool(verdict["response_helpful"])
 
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             res = list(pool.map(_score_fdb_clip, clips))
@@ -107,16 +105,12 @@ def judge_report(report_path: Path, *, max_workers: int = 8) -> dict[str, Any]:
         def _score_vb(s: dict[str, Any]) -> bool:
             if s.get("leaked"):
                 return False
-            prompt = f"User prompt: {s['prompt']}\nAssistant response: {s['response']}"
-            try:
-                verdict = _judge_yes_no(
-                    prompt,
-                    [("helpful_correct", "Is the assistant response accurate, relevant, helpful, and clean without raw tags?")],
-                    api_key,
-                )
-                return bool(verdict.get("helpful_correct", False))
-            except Exception:
-                return False
+            verdict = _judge_yes_no(
+                {"user_prompt": s["prompt"], "assistant_response": s["response"]},
+                [("helpful_correct", "Is assistant_response accurate, relevant, helpful, and clean without raw tags?")],
+                api_key,
+            )
+            return bool(verdict["helpful_correct"])
 
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             vb_res = list(pool.map(_score_vb, samples))
@@ -137,16 +131,12 @@ def judge_report(report_path: Path, *, max_workers: int = 8) -> dict[str, Any]:
             rubric_list = json.loads(rubric_raw) if isinstance(rubric_raw, str) else list(rubric_raw or [])
             if not rubric_list:
                 return s["axis"], bool(s.get("response"))
-            prompt = f"Rubric requirements:\n{json.dumps(rubric_list, indent=2)}\n\nModel response:\n{s['response']}"
-            try:
-                verdict = _judge_yes_no(
-                    prompt,
-                    [("satisfies_all_rubrics", "Does the model response satisfy ALL listed rubric requirements?")],
-                    api_key,
-                )
-                return s["axis"], bool(verdict.get("satisfies_all_rubrics", False))
-            except Exception:
-                return s["axis"], False
+            verdict = _judge_yes_no(
+                {"rubric_requirements": rubric_list, "model_response": s["response"]},
+                [("satisfies_all_rubrics", "Does model_response satisfy ALL listed rubric_requirements?")],
+                api_key,
+            )
+            return s["axis"], bool(verdict["satisfies_all_rubrics"])
 
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             amc_res = list(pool.map(_score_amc, samples))

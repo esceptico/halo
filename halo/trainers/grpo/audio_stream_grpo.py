@@ -368,7 +368,10 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
                         kv = kv_holder[0]
 
                         # Continue remaining ticks [diverged_tick + 1 .. n_ticks - 1]
+                        max_len = getattr(self.args, "max_length", None) or 4096
                         for t_idx in range(diverged_tick + 1, n_ticks):
+                            if len(all_ids[g]) + AUDIO_TOKENS_PER_TICK + self.max_new_tokens_per_tick + 16 >= max_len:
+                                break
                             step_ids = list(pending_g) + [AUDIO_TOKEN_ID] * AUDIO_TOKENS_PER_TICK
                             pending_g = []
                             all_ids[g].extend([AUDIO_TOKEN_ID] * AUDIO_TOKENS_PER_TICK)
@@ -397,6 +400,16 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
                             )
                             kv = out_t.past_key_values
                             tid, lp = self._sample_next_token(out_t.logits[0, -1])
+                            # Guard against runaway babbling rollouts (>8 actions in one <=30s clip)
+                            if len(all_actions[g]) >= 8 and tid != self._wait_id:
+                                tid = self._wait_id
+                                all_ids[g].append(self._wait_id)
+                                all_mm[g].append(0)
+                                all_pmask[g].append(False)
+                                all_weights[g].append(0.0)
+                                all_roll_lp[g].append(0.0)
+                                pending_g.append(self._wait_id)
+                                continue
                             self._finish_tick_emission(
                                 model,
                                 tok,
@@ -536,6 +549,11 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
         max_len = getattr(self.args, "max_length", None) or 4096
         if len(traj.input_ids) > max_len:
             raise ValueError(f"Rollout sequence length {len(traj.input_ids)} exceeded max_length={max_len}")
+        # Align cat_feats / cat_masks to the exact number of audio ticks present in traj.input_ids
+        n_audio_toks = sum(1 for tid in traj.input_ids if tid == AUDIO_TOKEN_ID)
+        n_audio_ticks = n_audio_toks // AUDIO_TOKENS_PER_TICK
+        feats_used = cat_feats[:n_audio_ticks]
+        masks_used = cat_masks[:n_audio_ticks]
         ids = torch.tensor([traj.input_ids], dtype=torch.long, device=device)
         mm = torch.tensor([traj.mm_token_type_ids], dtype=torch.long, device=device)
         attn = torch.ones_like(ids)
@@ -544,8 +562,8 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
             logits = model(
                 input_ids=ids,
                 attention_mask=attn,
-                input_features=cat_feats,
-                input_features_mask=cat_masks,
+                input_features=feats_used,
+                input_features_mask=masks_used,
                 mm_token_type_ids=mm,
                 use_cache=False,
             ).logits

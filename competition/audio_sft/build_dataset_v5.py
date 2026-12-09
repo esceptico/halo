@@ -69,6 +69,7 @@ FDB_V3_FORBIDDEN_TOOLS = frozenset(
         "update_search_filter",
         "track_order",
         "search_products",
+        "add_to_cart",
         "process_return",
         "cancel_order",
         "initiate_return",
@@ -305,50 +306,49 @@ def _run_dataset_audit_gate(
     print(f"Duration (s): pos median={pos_med:.1f} p90={pos_p90:.1f} | neg median={neg_med:.1f} p90={neg_p90:.1f}")
     print(f"Trailing silence (s): pos median={pos_tr_med:.1f} | neg median={neg_tr_med:.1f}")
 
-    # 2. Pure-numpy logistic regression AUC on acoustic nuisance features
-    auc = 0.5
-    if X and len(set(y)) == 2:
-        X_arr = np.asarray(X, dtype=np.float64)
-        y_arr = np.asarray(y, dtype=np.float64)
-        mu = X_arr.mean(axis=0)
-        sd = X_arr.std(axis=0) + 1e-8
-        Xn = (X_arr - mu) / sd
-        # 80/20 split
+    # 2. Pure-numpy logistic regression AUC on acoustic nuisance features (all clips AND speech-only clips!)
+    def _logreg_auc(rows_xy: list[tuple[list[float], int]]) -> float:
+        if not rows_xy or len({yy for _, yy in rows_xy}) < 2:
+            return 0.5
+        X_arr = np.asarray([xx for xx, _ in rows_xy], dtype=np.float64)
+        y_arr = np.asarray([yy for _, yy in rows_xy], dtype=np.float64)
+        Xn = (X_arr - X_arr.mean(axis=0)) / (X_arr.std(axis=0) + 1e-8)
         idx = np.arange(len(y_arr))
-        rng_np = np.random.default_rng(42)
-        rng_np.shuffle(idx)
+        np.random.default_rng(42).shuffle(idx)
         cut = int(0.8 * len(idx))
-        Xtr, ytr = Xn[idx[:cut]], y_arr[idx[:cut]]
-        Xte, yte = Xn[idx[cut:]], y_arr[idx[cut:]]
-        w = np.zeros(Xn.shape[1], dtype=np.float64)
-        b = 0.0
+        Xtr, ytr, Xte, yte = Xn[idx[:cut]], y_arr[idx[:cut]], Xn[idx[cut:]], y_arr[idx[cut:]]
+        w, b = np.zeros(Xn.shape[1], dtype=np.float64), 0.0
         for _ in range(300):
-            z = np.clip(Xtr @ w + b, -20, 20)
-            p = 1.0 / (1.0 + np.exp(-z))
+            p = 1.0 / (1.0 + np.exp(-np.clip(Xtr @ w + b, -20, 20)))
             err = p - ytr
             w -= 0.1 * ((Xtr.T @ err) / len(ytr) + 0.01 * w)
             b -= 0.1 * float(np.mean(err))
         scores = 1.0 / (1.0 + np.exp(-np.clip(Xte @ w + b, -20, 20)))
-        pos_s = scores[yte == 1]
-        neg_s = scores[yte == 0]
-        if len(pos_s) and len(neg_s):
-            # Exact Mann-Whitney U AUC via ranking
-            order = np.argsort(scores)
-            ranks = np.empty_like(order, dtype=np.float64)
-            ranks[order] = np.arange(1, len(scores) + 1)
-            auc = float((ranks[yte == 1].sum() - len(pos_s) * (len(pos_s) + 1) / 2.0) / (len(pos_s) * len(neg_s)))
-    print(f"Nuisance Classifier ROC-AUC (dur, rms, sil_ratio, lead_sil, trail_sil): {auc:.4f}")
+        pos_s, neg_s = scores[yte == 1], scores[yte == 0]
+        if not len(pos_s) or not len(neg_s):
+            return 0.5
+        order = np.argsort(scores)
+        ranks = np.empty_like(order, dtype=np.float64)
+        ranks[order] = np.arange(1, len(scores) + 1)
+        return float((ranks[yte == 1].sum() - len(pos_s) * (len(pos_s) + 1) / 2.0) / (len(pos_s) * len(neg_s)))
+
+    auc = _logreg_auc(list(zip(X, y, strict=True)))
+    speech_xy = [(f, yy) for f, yy in zip(X, y, strict=True) if f[1] >= 0.01 and f[2] < 0.85]
+    speech_auc = _logreg_auc(speech_xy)
+    print(f"Nuisance Classifier ROC-AUC: all={auc:.4f} | speech_only(n={len(speech_xy)})={speech_auc:.4f}")
 
     # 3. Disjointness check across SFT, RL, Eval parent_group_ids
     sft_groups = {r.get("group_id") for r in audio_sft if r.get("group_id")}
     rl_groups = {r.get("group_id") for r in rl_rows if r.get("group_id")}
     ev_groups = {r.get("group_id") for r in eval_rows if r.get("group_id")}
-    ov_sft_rl = len(sft_groups & rl_groups)
-    ov_sft_ev = len(sft_groups & ev_groups)
-    ov_rl_ev = len(rl_groups & ev_groups)
-    print(f"Group overlaps: SFT∩RL={ov_sft_rl}, SFT∩Eval={ov_sft_ev}, RL∩Eval={ov_rl_ev}")
+    ov_sft_rl = sft_groups & rl_groups
+    ov_sft_ev = sft_groups & ev_groups
+    ov_rl_ev = rl_groups & ev_groups
+    print(f"Group overlaps: SFT∩RL={len(ov_sft_rl)}, SFT∩Eval={len(ov_sft_ev)}, RL∩Eval={len(ov_rl_ev)}")
     if ov_sft_rl or ov_sft_ev or ov_rl_ev:
-        raise RuntimeError(f"LEAKAGE DETECTED: SFT∩RL={ov_sft_rl}, SFT∩Eval={ov_sft_ev}, RL∩Eval={ov_rl_ev}")
+        raise RuntimeError(
+            f"LEAKAGE DETECTED: SFT∩RL={sorted(ov_sft_rl)[:5]}, SFT∩Eval={sorted(ov_sft_ev)[:5]}, RL∩Eval={sorted(ov_rl_ev)[:5]}"
+        )
 
     return {
         "n_sft_audio": len(audio_sft),
@@ -360,7 +360,8 @@ def _run_dataset_audit_gate(
         "neg_dur_median_s": round(neg_med, 2),
         "pos_trail_median_s": round(pos_tr_med, 2),
         "neg_trail_median_s": round(neg_tr_med, 2),
-        "nuisance_auc": round(auc, 4),
+        "nuisance_auc_all": round(auc, 4),
+        "nuisance_auc_speech_only": round(speech_auc, 4),
     }
 
 
@@ -480,7 +481,7 @@ def build_all(seed: int = 2026) -> dict[str, Any]:
     import pyarrow.parquet as pq
     import soundfile as sf
     import torch
-    from datasets import load_dataset
+    from datasets import Audio, load_dataset
     from huggingface_hub import HfApi, hf_hub_download
     from scipy.signal import resample_poly
     from transformers import AutoModelForImageTextToText, AutoProcessor, pipeline
@@ -564,7 +565,8 @@ def build_all(seed: int = 2026) -> dict[str, Any]:
     # STEP 1: PERIT REAL STUDIO HUMAN STEREO CONVERSATIONS (CC-BY-4.0)
     # Speaker-pair disjoint split: Amanda_Heather -> eval; others split by file into SFT vs RL
     # =========================================================================
-    print("\n[1/5] Loading Whisper-large-v3-turbo and processing Perit real-human stereo calls...", flush=True)
+    # 1. Perit stage cache so restarts never redo 5 min of Whisper transcription!
+    stage1_cache = OUT_ROOT / "_cache_stage1_perit.json"
     asr = pipeline(
         "automatic-speech-recognition",
         model="openai/whisper-large-v3-turbo",
@@ -573,10 +575,24 @@ def build_all(seed: int = 2026) -> dict[str, Any]:
         chunk_length_s=25,
         batch_size=16,
     )
-
-    pm_path = hf_hub_download("perit-ai/perit-duplex-support-en", "data/metadata.csv", repo_type="dataset", token=tok)
-    with open(pm_path, encoding="utf-8") as pm_fh:
-        perit_meta = list(csv.DictReader(pm_fh))
+    perit_meta: list[dict[str, str]] = []
+    if stage1_cache.is_file():
+        print("\n[1/5] Loading cached Stage 1 (Perit)...", flush=True)
+        c1 = json.loads(stage1_cache.read_text(encoding="utf-8"))
+        sft_rows.extend(c1["sft"])
+        rl_rows.extend(c1["rl"])
+        eval_perit_rows.extend(c1["eval"])
+        feats_by_clip.update(c1["feats"])
+        for tname, dst in [("train_tones.npz", train_room_tones), ("rl_tones.npz", rl_room_tones), ("eval_tones.npz", eval_room_tones)]:
+            tp = OUT_ROOT / tname
+            if tp.is_file():
+                z = np.load(tp)
+                dst.extend([z[k] for k in z.files])
+    else:
+        print("\n[1/5] Loading Whisper-large-v3-turbo and processing Perit real-human stereo calls...", flush=True)
+        pm_path = hf_hub_download("perit-ai/perit-duplex-support-en", "data/metadata.csv", repo_type="dataset", token=tok)
+        with open(pm_path, encoding="utf-8") as pm_fh:
+            perit_meta = list(csv.DictReader(pm_fh))
     perit_by_pair: dict[str, list[dict[str, str]]] = defaultdict(list)
     for row in perit_meta:
         perit_by_pair[row["speaker_pair"]].append(row)
@@ -800,6 +816,16 @@ def build_all(seed: int = 2026) -> dict[str, Any]:
                 perit_counts[f"{split}_neg"] += 1
 
     print(f"  Perit done in {time.monotonic()-t0:.1f}s: {dict(perit_counts)}, room_tones(sft/rl/ev)=({len(train_room_tones)}/{len(rl_room_tones)}/{len(eval_room_tones)})", flush=True)
+    if not stage1_cache.is_file():
+        OUT_ROOT.mkdir(parents=True, exist_ok=True)
+        stage1_cache.write_text(
+            json.dumps({"sft": sft_rows, "rl": rl_rows, "eval": eval_perit_rows, "feats": feats_by_clip}),
+            encoding="utf-8",
+        )
+        for tname, src_t in [("train_tones.npz", train_room_tones), ("rl_tones.npz", rl_room_tones), ("eval_tones.npz", eval_room_tones)]:
+            if src_t:
+                np.savez(OUT_ROOT / tname, **{f"t{k}": v for k, v in enumerate(src_t)})
+        data_volume.commit()
 
     # =========================================================================
     # STEP 2: EMILIADUPLEX ENGLISH (Apache-2.0) — MATCHED POSITIVES & NEGATIVES + NATIVE MULTI-TOOL
@@ -816,9 +842,20 @@ def build_all(seed: int = 2026) -> dict[str, Any]:
     #   RL:  p010 (first 4 shards), p001 (shards 10..12), p012 (first 4 shards), delegation (shards 10..12), tool_use (shards 20..24)
     #   Eval: official held_out/qa/p001..p012 + tool_use_100mb/held_out
     emilia_plan = [
-        ("sft", "emilia_qa", _pick_shards("data/qa/p002/", 0, 3) + _pick_shards("data/qa/p003/", 0, 3) + _pick_shards("data/qa/p004/", 0, 3) + _pick_shards("data/qa/p005/", 0, 3), 1200, 300),
-        ("sft", "emilia_backchannel", _pick_shards("data/qa/p001/", 0, 8), 550, 150),
-        ("sft", "emilia_distractors", _pick_shards("data/qa/p011/", 0, 8), 550, 220),
+        (
+            "sft",
+            "emilia_qa",
+            _pick_shards("data/qa/p002/", 0, 3)
+            + _pick_shards("data/qa/p003/", 0, 3)
+            + _pick_shards("data/qa/p004/", 0, 3)
+            + _pick_shards("data/qa/p005/", 0, 3)
+            + _pick_shards("data/qa/p006/", 0, 3)
+            + _pick_shards("data/qa/p007/", 0, 3),
+            1200,
+            350,
+        ),
+        ("sft", "emilia_backchannel", _pick_shards("data/qa/p001/", 0, 8), 550, 180),
+        ("sft", "emilia_distractors", _pick_shards("data/qa/p011/", 0, 9), 550, 240),
         ("rl", "emilia_qa", _pick_shards("data/qa/p010/", 0, 4), 120, 60),
         ("rl", "emilia_backchannel", _pick_shards("data/qa/p001/", 12, 3), 60, 30),
         ("rl", "emilia_distractors", _pick_shards("data/qa/p012/", 0, 4), 60, 40),
@@ -863,8 +900,11 @@ def build_all(seed: int = 2026) -> dict[str, Any]:
                     continue
                 user_mono = wav[:, 0] if wav.ndim == 2 else wav
 
-                # Build 1 positive window from this session
-                if p_done < pos_target:
+                # Alternate positive vs matched negative proportionally so both fill evenly across shards!
+                want_pos = p_done < pos_target and (
+                    n_done >= neg_target or (p_done / max(1, pos_target)) <= (n_done / max(1, neg_target))
+                )
+                if want_pos:
                     n_win = rng.choice([1, 1, 2, 2, 3]) if split != "eval" else rng.choice([1, 2])
                     start_idx = rng.randint(0, max(0, len(clean_turns) - 1))
                     chosen = [clean_turns[start_idx]]
@@ -1203,16 +1243,33 @@ def build_all(seed: int = 2026) -> dict[str, Any]:
         b = _stable_bucket(k, 10)
         return "sft" if b <= 6 else ("rl" if b <= 8 else "eval")
 
-    # 3A: LibriSpeech (train.clean.100 for SFT/RL, test.clean for Eval)
-    for ls_split, forced_split, max_rows in [("train.clean.100", None, 1600), ("test.clean", "eval", 160)]:
-        ds_ls = load_dataset("openslr/librispeech_asr", "clean", split=ls_split, streaming=True)
+    def _decode_hf_audio(audio_d: Any) -> tuple[np.ndarray, int] | None:
+        if not isinstance(audio_d, dict):
+            return None
+        if audio_d.get("bytes"):
+            w, s = sf.read(io.BytesIO(audio_d["bytes"]), dtype="float32")
+        elif audio_d.get("path") and Path(str(audio_d["path"])).is_file():
+            w, s = sf.read(str(audio_d["path"]), dtype="float32")
+        elif audio_d.get("array") is not None:
+            w, s = np.asarray(audio_d["array"], dtype=np.float32), int(audio_d.get("sampling_rate", SAMPLE_RATE))
+        else:
+            return None
+        if w.ndim == 2:
+            w = w[:, 0]
+        return w.astype(np.float32), int(s)
+
+    # 3A: LibriSpeech ("train.100" for SFT/RL, "test" for Eval under config "clean")
+    for ls_split, forced_split, max_rows in [("train.100", None, 4000), ("test", "eval", 400)]:
+        ds_ls = load_dataset("openslr/librispeech_asr", "clean", split=ls_split, streaming=True).cast_column("audio", Audio(decode=False))
         for idx_ls, row in enumerate(ds_ls):
             if idx_ls >= max_rows:
                 break
             spk = str(row["speaker_id"])
-            sp = forced_split or ("sft" if _stable_bucket(f"ls:{spk}", 10) <= 7 else "rl")
-            arr = np.asarray(row["audio"]["array"], dtype=np.float32)
-            sr = int(row["audio"]["sampling_rate"])
+            sp = forced_split or ("sft" if _stable_bucket(f"ls:{spk}", 10) <= 6 else "rl")
+            dec = _decode_hf_audio(row.get("audio"))
+            if dec is None:
+                continue
+            arr, sr = dec
             if sr != SAMPLE_RATE or len(arr) < 3 * SAMPLE_RATE or len(arr) > 20 * SAMPLE_RATE:
                 continue
             txt = " ".join(str(row["text"]).strip().split())
@@ -1221,11 +1278,13 @@ def build_all(seed: int = 2026) -> dict[str, Any]:
             dur_s = len(arr) / SAMPLE_RATE
             gid = f"librispeech:{spk}"
 
-            # Route 1/3 to Simultaneous Live Translation positives (long enough for 2-4 clauses), 2/3 to real-human negatives
+            # Route eligible multi-clause clips to Simultaneous Live Translation across SFT, RL, AND Eval!
             need_lt = (sp == "sft" and len(live_trans_candidates["sft"]) < 360) or (
                 sp == "rl" and len(live_trans_candidates["rl"]) < 55
             ) or (sp == "eval" and len(live_trans_candidates["eval"]) < 10)
-            if need_lt and dur_s >= 7.0 and len(txt.split()) >= 14:
+            min_dur_lt = 5.0 if sp == "eval" else 6.5
+            min_words_lt = 10 if sp == "eval" else 13
+            if need_lt and dur_s >= min_dur_lt and len(txt.split()) >= min_words_lt:
                 live_trans_candidates[sp].append({"pcm": arr, "text": txt, "gid": gid, "src": "librispeech"})
                 continue
 
@@ -1255,72 +1314,87 @@ def build_all(seed: int = 2026) -> dict[str, Any]:
                 real_neg_counts[f"ls_{sp}"] += 1
 
     # 3B: Open-Yap (casual real human monologues -> BOTH direct QA positives & chatter negatives!)
-    ds_oy = load_dataset("TheAgenticDataCompany/open-yap-1k", split="train", streaming=True)
-    for idx_oy, row in enumerate(ds_oy):
-        if idx_oy >= 1200:
-            break
-        uid = str(row.get("id", idx_oy))
-        sp = _split_from_key(f"oy:{uid}")
-        audio_d = row.get("audio") or {}
-        if not audio_d or "array" not in audio_d:
-            continue
-        arr = np.asarray(audio_d["array"], dtype=np.float32)
-        sr = int(audio_d["sampling_rate"])
-        if sr != SAMPLE_RATE:
-            from scipy.signal import resample
-
-            arr = resample(arr, int(round(len(arr) * SAMPLE_RATE / sr))).astype(np.float32)
-        dur_s = len(arr) / SAMPLE_RATE
-        if dur_s < 2.5 or dur_s > 22.0:
-            continue
-        txt = " ".join(str(row.get("text") or row.get("transcript") or "").strip().split())
-        gid = f"openyap:{uid}"
-
-        # Direct real-human question under DEFAULT prompt -> destroys AMI/Open-Yap=negative shortcut!
-        if sp in ("sft", "rl") and txt.endswith("?") and len(txt.split()) >= 5 and len(txt) <= 180:
-            cap_q = 120 if sp == "sft" else 25
-            if len(real_qa_candidates[sp]) < cap_q:
-                real_qa_candidates[sp].append({"pcm": arr, "text": txt, "gid": gid, "src": "openyap"})
+    try:
+        ds_oy = load_dataset("TheAgenticDataCompany/open-yap-1k", split="Sample", streaming=True).cast_column("audio", Audio(decode=False))
+        for idx_oy, row in enumerate(ds_oy):
+            if idx_oy >= 900:
+                break
+            uid = str(row.get("id", row.get("audio_id", idx_oy)))
+            sp = _split_from_key(f"oy:{uid}")
+            dec = _decode_hf_audio(row.get("audio"))
+            if dec is None:
                 continue
+            arr, sr = dec
+            if sr != SAMPLE_RATE:
+                from scipy.signal import resample
 
-        neg_cap = 350 if sp == "sft" else (60 if sp == "rl" else 10)
-        if real_neg_counts[f"oy_{sp}"] < neg_cap and "?" not in txt and not INTERROGATIVE_START_RE.match(txt):
-            tone_pool = train_room_tones if sp == "sft" else (rl_room_tones if sp == "rl" else eval_room_tones)
-            lead_s = rng.uniform(0.4, 6.0)
-            trail_s = rng.uniform(5.0, 12.0) if rng.random() < 0.6 else rng.uniform(0.5, 4.0)
-            pcm_out, _ = _pad_with_room_tone(arr, rng, tone_pool, lead_s=lead_s, trail_s=trail_s)
-            if len(pcm_out) / SAMPLE_RATE > 29.5:
-                pcm_out = pcm_out[: int(29.5 * SAMPLE_RATE)]
-            tlist = sft_rows if sp == "sft" else (rl_rows if sp == "rl" else eval_open_mic_rows)
-            _save_clip(
-                tlist,
-                f"oy_{sp}",
-                f"oy_neg_{sp}_{real_neg_counts[f'oy_{sp}']:04d}",
-                pcm_out,
-                slice_name="restraint_real_human",
-                sub_slice="openyap_speech_then_silence" if trail_s >= 5.0 else "openyap_chatter",
-                source="openyap",
-                source_group="librispeech_ami_openyap",
-                group_id=gid,
-                events=[],
-                user_transcript=txt,
-            )
-            real_neg_counts[f"oy_{sp}"] += 1
+                arr = resample(arr, int(round(len(arr) * SAMPLE_RATE / sr))).astype(np.float32)
+            dur_s = len(arr) / SAMPLE_RATE
+            if dur_s < 2.5:
+                continue
+            if dur_s > 22.0:
+                arr = arr[: int(18.0 * SAMPLE_RATE)]
+            txt = " ".join(str(row.get("text") or row.get("transcript") or row.get("transcription") or "").strip().split())
+            gid = f"openyap:{uid}"
+
+            # Direct real-human question under DEFAULT prompt -> destroys AMI/Open-Yap=negative shortcut!
+            if sp in ("sft", "rl") and txt.endswith("?") and len(txt.split()) >= 5 and len(txt) <= 180:
+                cap_q = 120 if sp == "sft" else 25
+                if len(real_qa_candidates[sp]) < cap_q:
+                    real_qa_candidates[sp].append({"pcm": arr, "text": txt, "gid": gid, "src": "openyap"})
+                    continue
+
+            neg_cap = 350 if sp == "sft" else (60 if sp == "rl" else 10)
+            if real_neg_counts[f"oy_{sp}"] < neg_cap and "?" not in txt and not INTERROGATIVE_START_RE.match(txt):
+                tone_pool = train_room_tones if sp == "sft" else (rl_room_tones if sp == "rl" else eval_room_tones)
+                lead_s = rng.uniform(0.4, 6.0)
+                trail_s = rng.uniform(5.0, 12.0) if rng.random() < 0.6 else rng.uniform(0.5, 4.0)
+                pcm_out, _ = _pad_with_room_tone(arr, rng, tone_pool, lead_s=lead_s, trail_s=trail_s)
+                if len(pcm_out) / SAMPLE_RATE > 29.5:
+                    pcm_out = pcm_out[: int(29.5 * SAMPLE_RATE)]
+                tlist = sft_rows if sp == "sft" else (rl_rows if sp == "rl" else eval_open_mic_rows)
+                _save_clip(
+                    tlist,
+                    f"oy_{sp}",
+                    f"oy_neg_{sp}_{real_neg_counts[f'oy_{sp}']:04d}",
+                    pcm_out,
+                    slice_name="restraint_real_human",
+                    sub_slice="openyap_speech_then_silence" if trail_s >= 5.0 else "openyap_chatter",
+                    source="openyap",
+                    source_group="librispeech_ami_openyap",
+                    group_id=gid,
+                    events=[],
+                    user_transcript=txt,
+                )
+                real_neg_counts[f"oy_{sp}"] += 1
+    except Exception as exc:
+        print(f"  [warn] Open-Yap skipped after partial/error: {exc}", flush=True)
 
     # 3C: AMI Meeting Corpus (real multi-speaker room audio, split strictly by meeting_id!)
-    ds_ami = load_dataset("edinburghcstr/ami", "ihm", split="train", streaming=True)
+    ds_ami = load_dataset("edinburghcstr/ami", "ihm", split="train", streaming=True).cast_column("audio", Audio(decode=False))
     ami_buffers: dict[tuple[str, str], list[tuple[np.ndarray, str]]] = defaultdict(list)
     for idx_a, row in enumerate(ds_ami):
         if idx_a >= 3500:
             break
         mid = str(row.get("meeting_id", "unknown"))
         sp = _split_from_key(f"ami:{mid}")
-        arr = np.asarray(row["audio"]["array"], dtype=np.float32)
-        sr = int(row["audio"]["sampling_rate"])
+        dec = _decode_hf_audio(row.get("audio"))
+        if dec is None:
+            continue
+        arr, sr = dec
         if sr != SAMPLE_RATE or len(arr) < 8000:
             continue
         txt = " ".join(str(row.get("text", "")).strip().split())
-        if not txt or "?" in txt or INTERROGATIVE_START_RE.match(txt):
+        if not txt:
+            continue
+        # Also route clean AMI standalone questions (AMI transcripts lack '?' so match leading interrogative!)
+        is_q = txt.endswith("?") or bool(INTERROGATIVE_START_RE.match(txt))
+        if sp in ("sft", "rl") and is_q and 5 <= len(txt.split()) <= 24 and len(arr) >= 2 * SAMPLE_RATE:
+            cap_q = 150 if sp == "sft" else 30
+            if len(real_qa_candidates[sp]) < cap_q:
+                real_qa_candidates[sp].append({"pcm": arr, "text": txt + ("?" if not txt.endswith("?") else ""), "gid": f"ami:{mid}", "src": f"ami/{mid}"})
+                continue
+        if is_q or "?" in txt:
             continue
         ami_buffers[(sp, mid)].append((arr, txt))
 
@@ -1653,6 +1727,12 @@ def build_all(seed: int = 2026) -> dict[str, Any]:
                 window_max_t=shifted[0]["t"] + 2.0,
                 user_transcript=src_rec.get("user_transcript", ""),
             )
+
+    # Enforce strict split disjointness before auditing (eval takes priority, then RL, then SFT)
+    ev_gids = {r.get("group_id") for r in (eval_perit_rows + eval_emilia_rows + eval_open_mic_rows) if r.get("group_id")}
+    rl_rows = [r for r in rl_rows if r.get("group_id") not in ev_gids]
+    rl_gids = {r.get("group_id") for r in rl_rows if r.get("group_id")}
+    sft_rows = [r for r in sft_rows if r.get("group_id") not in ev_gids and r.get("group_id") not in rl_gids]
 
     # Plain general-capabilities anchors (600 rows)
     plain_rows = _generate_expanded_plain_anchors(seed=seed)
