@@ -580,7 +580,7 @@ def train_v10_sft(
     else:
         print(f"Reusing existing completed Stage 0 warmup at {warmup_out}", flush=True)
 
-    # Pre-validate every single record through build_stream_sequence before GPU training starts!
+    # Pre-validate every single record through build_stream_sequence (cached prefixes, ~3s total!)
     _run_cmd(
         [
             "python",
@@ -591,14 +591,20 @@ def train_v10_sft(
                 "proc = AutoProcessor.from_pretrained('google/gemma-4-12B-it', revision='43c9d014b231474fa7212dbb48a762566c2b255d')\n"
                 "w_id, nl_id, s_id, _ = resolve_dpo_decision_ids(proc.tokenizer, wait_token='<unused0>', say_token='<unused1>')\n"
                 "recs = load_audio_stream_records(['/mnt/data/halo_audio_v5/train_sft.jsonl', '/mnt/data/halo_audio_v5/train_rl.jsonl'])\n"
+                "pref_cache = {}\n"
                 "max_len = 0\n"
                 "for r in recs:\n"
                 "    if r.get('modality') == 'plain_text': continue\n"
-                "    pref = build_stream_prefix_ids(proc, r['system_prompt'], native=True, single_tool=True, tool_declarations=r.get('tool_declarations'), wait_token='<unused0>', say_token='<unused1>')\n"
+                "    decls = r.get('tool_declarations')\n"
+                "    key = (r['system_prompt'], tuple(decls) if decls is not None else None)\n"
+                "    pref = pref_cache.get(key)\n"
+                "    if pref is None:\n"
+                "        pref = build_stream_prefix_ids(proc, r['system_prompt'], native=True, single_tool=True, tool_declarations=decls, wait_token='<unused0>', say_token='<unused1>')\n"
+                "        pref_cache[key] = pref\n"
                 "    seq = build_stream_sequence(r, proc.tokenizer, pref, w_id, nl_id, say_token_id=s_id)\n"
                 "    max_len = max(max_len, len(seq['input_ids']))\n"
                 "assert max_len <= 4096, f'max_len={max_len} > 4096'\n"
-                "print(f'Pre-validated {len(recs)} SFT+RL records cleanly! max_len={max_len}', flush=True)\n"
+                "print(f'Pre-validated {len(recs)} SFT+RL records cleanly! unique_prefixes={len(pref_cache)}, max_len={max_len}', flush=True)\n"
             ),
         ]
     )

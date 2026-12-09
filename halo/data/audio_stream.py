@@ -205,7 +205,13 @@ def verify_native_tool_tokenizer(tokenizer: TokenizerLike) -> dict[str, int]:
 
 
 def resolve_single_token_id(tokenizer: Any, token_text: str) -> int:
-    """Resolve a single vocabulary token id, checking the raw vocab table before subword encoding."""
+    """Resolve a single vocabulary token id in O(1) before falling back to subword encoding."""
+    conv = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(conv):
+        tid = conv(token_text)
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        if isinstance(tid, int) and tid >= 0 and (unk_id is None or tid != unk_id):
+            return tid
     get_vocab = getattr(tokenizer, "get_vocab", None)
     if callable(get_vocab):
         vocab = get_vocab()
