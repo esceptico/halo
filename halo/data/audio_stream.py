@@ -101,6 +101,60 @@ def _tool_string(value: str) -> str:
     return f"{TOOL_QUOTE}{value}{TOOL_QUOTE}"
 
 
+def format_gemma_tool_value(value: Any) -> str:
+    """Format a Python scalar/container into Gemma 4 native tool-call syntax."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return "null"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, list):
+        return "[" + ",".join(format_gemma_tool_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        parts = [f"{k}:{format_gemma_tool_value(v)}" for k, v in sorted(value.items())]
+        return "{" + ",".join(parts) + "}"
+    clean = str(value).replace("<", "").replace("\n", " ").replace("\r", " ").strip()
+    return f"{TOOL_QUOTE}{clean}{TOOL_QUOTE}"
+
+
+def format_gemma_tool_declaration(
+    name: str,
+    description: str,
+    properties: Mapping[str, Mapping[str, Any]],
+    required: Sequence[str] = (),
+) -> str:
+    """Build one Gemma 4 native ``<|tool>declaration:...<tool|>`` string."""
+    clean_desc = str(description).replace("<", "").replace("\n", " ").strip() or name
+    prop_parts: list[str] = []
+    for key in sorted(properties):
+        spec = properties[key]
+        p_desc = str(spec.get("description", key)).replace("<", "").replace("\n", " ").strip() or key
+        p_type = str(spec.get("type", "STRING")).upper()
+        prop_parts.append(f"{key}:{{description:{TOOL_QUOTE}{p_desc}{TOOL_QUOTE},type:{TOOL_QUOTE}{p_type}{TOOL_QUOTE}}}")
+    req_parts = ",".join(f"{TOOL_QUOTE}{r}{TOOL_QUOTE}" for r in required)
+    return (
+        f"{TOOL_OPEN}declaration:{name}{{description:{TOOL_QUOTE}{clean_desc}{TOOL_QUOTE},"
+        f"parameters:{{properties:{{{','.join(prop_parts)}}},required:[{req_parts}],type:{TOOL_QUOTE}OBJECT{TOOL_QUOTE}}}}}"
+        f"{TOOL_CLOSE}"
+    )
+
+
+def format_gemma_tool_call(name: str, arguments: Mapping[str, Any]) -> str:
+    """Build one Gemma 4 native ``<|tool_call>call:name{...}<tool_call|>`` string."""
+    arg_parts = [f"{k}:{format_gemma_tool_value(v)}" for k, v in sorted(arguments.items())]
+    return f"{CALL_OPEN}call:{name}{{{','.join(arg_parts)}}}{CALL_CLOSE}"
+
+
+def format_gemma_tool_response(name: str, payload: Mapping[str, Any] | str) -> str:
+    """Build one Gemma 4 native ``<|tool_response>response:name{...}<tool_response|>`` string."""
+    if isinstance(payload, Mapping):
+        body = ",".join(f"{k}:{format_gemma_tool_value(v)}" for k, v in sorted(payload.items()))
+    else:
+        body = f"result:{format_gemma_tool_value(payload)}"
+    return f"{RESPONSE_OPEN}response:{name}{{{body}}}{RESPONSE_CLOSE}"
+
+
 def _tool_declaration(name: str, description: str, query_description: str) -> str:
     quote = _tool_string
     return (
@@ -343,12 +397,16 @@ def build_stream_prefix_ids(
     *,
     native: bool = False,
     single_tool: bool = False,
+    tool_declarations: Sequence[str] | None = None,
     wait_token: str = STREAM_WAIT_TOKEN,
     say_token: str = STREAM_SAY_TOKEN,
 ) -> list[int]:
     """Build the Gemma 4 prefix token ids up to and including the single ``<|audio>`` opener."""
     adapted = adapt_system_prompt_for_stream(system_prompt, wait_token=wait_token, say_token=say_token)
-    if single_tool:
+    if tool_declarations is not None:
+        if tool_declarations:
+            adapted += "\n" + "".join(tool_declarations)
+    elif single_tool:
         adapted += "\n" + "".join(SINGLE_TOOL_DECLARATIONS)
     elif native:
         adapted += "\n" + "".join(TOOL_DECLARATIONS)

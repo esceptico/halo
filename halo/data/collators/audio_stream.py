@@ -66,7 +66,7 @@ class AudioStreamDataCollator:
         self.include_tick_preferences = include_tick_preferences
         self.require_single_tool = require_single_tool
         self.pad_token_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
-        self._prefix_cache: dict[tuple[str, bool, bool], list[int]] = {}
+        self._prefix_cache: dict[tuple[str, bool, bool, tuple[str, ...] | None], list[int]] = {}
         self.say_token_id = resolve_say_token_id(self.tokenizer, say_token=say_token)
 
         if include_tick_preferences:
@@ -90,8 +90,16 @@ class AudioStreamDataCollator:
             return self.records[int(example["record_index"])]
         return example
 
-    def _prefix_ids(self, system_prompt: str, *, native: bool, single_tool: bool) -> list[int]:
-        key = (system_prompt, native, single_tool)
+    def _prefix_ids(
+        self,
+        system_prompt: str,
+        *,
+        native: bool,
+        single_tool: bool,
+        tool_declarations: Sequence[str] | None = None,
+    ) -> list[int]:
+        decl_key = tuple(tool_declarations) if tool_declarations is not None else None
+        key = (system_prompt, native, single_tool, decl_key)
         cached = self._prefix_cache.get(key)
         if cached is None:
             cached = build_stream_prefix_ids(
@@ -99,6 +107,7 @@ class AudioStreamDataCollator:
                 system_prompt,
                 native=native,
                 single_tool=single_tool,
+                tool_declarations=tool_declarations,
                 wait_token=self.wait_token,
                 say_token=self.say_token,
             )
@@ -164,7 +173,13 @@ class AudioStreamDataCollator:
                         mine_wait_ticks=(),
                     )
             else:
-                prefix = self._prefix_ids(str(record["system_prompt"]), native=native, single_tool=single_tool)
+                raw_decls = record.get("tool_declarations")
+                prefix = self._prefix_ids(
+                    str(record["system_prompt"]),
+                    native=native,
+                    single_tool=single_tool,
+                    tool_declarations=raw_decls if raw_decls is not None else None,
+                )
                 seq = build_stream_sequence(
                     record,
                     self.tokenizer,

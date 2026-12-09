@@ -22,6 +22,9 @@ DPO_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-dpo.yaml"
 V9_WARMUP_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v9-warmup.yaml"
 V9_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v9-sft.yaml"
 V9_DPO_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v9-dpo.yaml"
+V10_WARMUP_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v10-warmup.yaml"
+V10_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v10-sft.yaml"
+V10_GRPO_CONFIG = "examples/grpo/gemma4/gemma4-12b-audio-stream-v10-grpo.yaml"
 PLAIN_ANCHORS_PATH = "/mnt/data/halo_audio_v4/plain_general_anchors.jsonl"
 
 app = modal.App("halo-audio-native")
@@ -46,6 +49,7 @@ def verify_cpu() -> dict[str, Any]:
             "pytest",
             "-q",
             "tests/cpu/data/test_audio_stream_collator.py",
+            "tests/cpu/grpo/test_audio_stream_grpo.py",
             "tests/cpu/trainers/test_loss_kwargs_contract.py",
             "tests/cpu/conventions/test_import_layering.py",
             "tests/cpu/conventions/test_hosted_conventions_are_stdlib.py",
@@ -58,6 +62,7 @@ def verify_cpu() -> dict[str, Any]:
             (
                 "import sys\n"
                 "from trl import SFTConfig\n"
+                "from halo.configs.grpo_audio_stream import AudioStreamGRPOScriptArguments\n"
                 "from halo.configs.parser import HaloArgumentParser\n"
                 "from halo.configs.parallelism_arguments import ParallelismArguments\n"
                 "from halo.configs.preference import AudioStreamDPOScriptArguments\n"
@@ -67,6 +72,8 @@ def verify_cpu() -> dict[str, Any]:
                 "    'examples/sft/gemma4/gemma4-12b-audio-stream-sft.yaml',\n"
                 "    'examples/sft/gemma4/gemma4-12b-audio-stream-v9-warmup.yaml',\n"
                 "    'examples/sft/gemma4/gemma4-12b-audio-stream-v9-sft.yaml',\n"
+                "    'examples/sft/gemma4/gemma4-12b-audio-stream-v10-warmup.yaml',\n"
+                "    'examples/sft/gemma4/gemma4-12b-audio-stream-v10-sft.yaml',\n"
                 "):\n"
                 "    sys.argv = ['sft.py', cfg, '--use_cpu=true', '--bf16=false']\n"
                 "    p = HaloArgumentParser((SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments))\n"
@@ -78,7 +85,13 @@ def verify_cpu() -> dict[str, Any]:
                 "    sys.argv = ['audio_stream_dpo.py', cfg, '--use_cpu=true', '--bf16=false']\n"
                 "    p = HaloArgumentParser((AudioStreamDPOScriptArguments, SFTConfig, ModelArguments, ParallelismArguments))\n"
                 "    p.parse_dict(p.load_values())\n"
-                "print('Strict Halo YAML parse OK for all 5 Gemma 4 audio-stream configs!')\n"
+                "for cfg in (\n"
+                "    'examples/grpo/gemma4/gemma4-12b-audio-stream-v10-grpo.yaml',\n"
+                "):\n"
+                "    sys.argv = ['audio_stream_grpo.py', cfg, '--use_cpu=true', '--bf16=false']\n"
+                "    p = HaloArgumentParser((AudioStreamGRPOScriptArguments, SFTConfig, ModelArguments, ParallelismArguments))\n"
+                "    p.parse_dict(p.load_values())\n"
+                "print('Strict Halo YAML parse OK for all 8 Gemma 4 audio-stream configs!')\n"
             ),
         ]
     )
@@ -531,6 +544,95 @@ def probe_tokens() -> dict[str, Any]:
     }
 
 
+@app.function(
+    image=halo_image,
+    gpu="H100",
+    memory=65536,
+    volumes={"/mnt/hf": hf_volume, "/mnt/data": data_volume},
+    secrets=[hf_secret],
+    timeout=21600,
+)
+def train_v10_sft(
+    smoke: bool = False,
+    warmup_out: str = "/mnt/data/halo_audio_v5/checkpoints/gemma4-12b-audio-v10-warmup",
+    sft_out: str = "/mnt/data/halo_audio_v5/checkpoints/gemma4-12b-audio-v10-sft",
+) -> dict[str, Any]:
+    """Run v10 Stage 0 (orthogonal <unused0>/<unused1> warmup) + Stage 1 (real-audio SFT) on 1x H100."""
+    t0 = time.time()
+    Path("/tmp/hf_datasets").mkdir(parents=True, exist_ok=True)
+    Path("/tmp/halo_tmp").mkdir(parents=True, exist_ok=True)
+    if smoke:
+        warmup_out = "/mnt/data/halo_audio_v5/checkpoints/gemma4-12b-audio-v10-smoke-warmup"
+        sft_out = "/mnt/data/halo_audio_v5/checkpoints/gemma4-12b-audio-v10-smoke-sft"
+
+    cmd_w = [
+        "python",
+        "scripts/training/sft.py",
+        V10_WARMUP_CONFIG,
+        f"--output_dir={warmup_out}",
+        "--overwrite_output_dir=true",
+    ]
+    if smoke:
+        cmd_w += ["--max_steps=4", "--save_steps=4", "--logging_steps=1"]
+    _run_cmd(cmd_w)
+    data_volume.commit()
+
+    cmd_s = [
+        "python",
+        "scripts/training/sft.py",
+        V10_SFT_CONFIG,
+        f"--audio_stream_base_adapter_path={warmup_out}",
+        f"--output_dir={sft_out}",
+        "--overwrite_output_dir=true",
+    ]
+    if smoke:
+        cmd_s += ["--max_steps=4", "--save_strategy=steps", "--save_steps=4", "--logging_steps=1"]
+    _run_cmd(cmd_s)
+    data_volume.commit()
+    return {"status": "ok", "warmup_out": warmup_out, "sft_out": sft_out, "wall_s": round(time.time() - t0, 1)}
+
+
+@app.function(
+    image=halo_image,
+    gpu="H100",
+    memory=65536,
+    volumes={"/mnt/hf": hf_volume, "/mnt/data": data_volume},
+    secrets=[hf_secret],
+    timeout=21600,
+)
+def train_v10_grpo(
+    smoke: bool = False,
+    base_adapter_path: str = "",
+    output_dir: str = "/mnt/data/halo_audio_v5/checkpoints/gemma4-12b-audio-v10-grpo",
+    max_steps: int = -1,
+    learning_rate: float = 0.0,
+) -> dict[str, Any]:
+    """Run native Halo on-policy Audio-Stream GRPO RL (`scripts/training/grpo/audio_stream_grpo.py`) on 1x H100."""
+    t0 = time.time()
+    Path("/tmp/hf_datasets").mkdir(parents=True, exist_ok=True)
+    Path("/tmp/halo_tmp").mkdir(parents=True, exist_ok=True)
+    if smoke:
+        output_dir = "/mnt/data/halo_audio_v5/checkpoints/gemma4-12b-audio-v10-smoke-grpo"
+    cmd = [
+        "python",
+        "scripts/training/grpo/audio_stream_grpo.py",
+        V10_GRPO_CONFIG,
+        f"--output_dir={output_dir}",
+        "--overwrite_output_dir=true",
+    ]
+    if base_adapter_path:
+        cmd.append(f"--base_adapter_path={base_adapter_path}")
+    if smoke:
+        cmd += ["--max_steps=3", "--save_steps=3", "--logging_steps=1", "--gradient_accumulation_steps=2"]
+    elif max_steps > 0:
+        cmd.append(f"--max_steps={max_steps}")
+    if learning_rate > 0:
+        cmd.append(f"--learning_rate={learning_rate}")
+    _run_cmd(cmd)
+    data_volume.commit()
+    return {"status": "ok", "output_dir": output_dir, "wall_s": round(time.time() - t0, 1)}
+
+
 @app.local_entrypoint()
 def main(
     action: str = "verify",
@@ -552,6 +654,15 @@ def main(
         print(probe_tokens.remote(), flush=True)
     elif action == "v9":
         print(train_v9_pipeline.remote(smoke=smoke), flush=True)
+    elif action == "v10_sft":
+        print(train_v10_sft.remote(smoke=smoke), flush=True)
+    elif action == "v10_grpo":
+        grpo_kw: dict[str, Any] = {"smoke": smoke, "max_steps": max_steps}
+        if base_adapter_path:
+            grpo_kw["base_adapter_path"] = base_adapter_path
+        if output_dir:
+            grpo_kw["output_dir"] = output_dir
+        print(train_v10_grpo.remote(**grpo_kw), flush=True)
     elif action == "sft":
         kwargs: dict[str, Any] = {
             "max_steps": max_steps,
