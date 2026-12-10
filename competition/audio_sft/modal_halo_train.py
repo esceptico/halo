@@ -27,6 +27,11 @@ V10_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v10-sft.yaml"
 V10_GRPO_CONFIG = "examples/grpo/gemma4/gemma4-12b-audio-stream-v10-grpo.yaml"
 V10B_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v10b-sft.yaml"
 V10B_GRPO_CONFIG = "examples/grpo/gemma4/gemma4-12b-audio-stream-v10b-grpo.yaml"
+V11_SMALL_WARMUP_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v11-small-warmup.yaml"
+V11_SMALL_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v11-small-sft.yaml"
+V11_WARMUP_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v11-warmup.yaml"
+V11_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v11-sft.yaml"
+V11_GRPO_CONFIG = "examples/grpo/gemma4/gemma4-12b-audio-stream-v11-grpo.yaml"
 PLAIN_ANCHORS_PATH = "/mnt/data/halo_audio_v4/plain_general_anchors.jsonl"
 
 app = modal.App("halo-audio-native")
@@ -727,6 +732,124 @@ def train_v10b_grpo(
     return {"status": "ok", "output_dir": output_dir, "wall_s": round(time.time() - t0, 1)}
 
 
+@app.function(
+    image=halo_image,
+    gpu="H100",
+    memory=65536,
+    volumes={"/mnt/hf": hf_volume, "/mnt/data": data_volume},
+    secrets=[hf_secret],
+    timeout=14400,
+)
+def train_v11_small_sft(
+    warmup_dir: str = "/mnt/data/halo_audio_v11_small/checkpoints/gemma4-12b-audio-v11-small-v2-warmup",
+    output_dir: str = "/mnt/data/halo_audio_v11_small/checkpoints/gemma4-12b-audio-v11-small-v2-sft",
+    max_steps: int = -1,
+    skip_warmup: bool = False,
+) -> dict[str, Any]:
+    """Run clean v11_small Stage 0 warmup + Stage 1 LoRA SFT on Base Gemma-4 12B inside stock halo:hopper-1.3.0."""
+    t0 = time.time()
+    Path("/tmp/hf_datasets").mkdir(parents=True, exist_ok=True)
+    Path("/tmp/halo_tmp").mkdir(parents=True, exist_ok=True)
+    if not skip_warmup:
+        _run_cmd(
+            [
+                "python",
+                "scripts/training/sft.py",
+                V11_SMALL_WARMUP_CONFIG,
+                f"--output_dir={warmup_dir}",
+                "--overwrite_output_dir=true",
+            ]
+        )
+        data_volume.commit()
+    cmd = [
+        "python",
+        "scripts/training/sft.py",
+        V11_SMALL_SFT_CONFIG,
+        f"--audio_stream_base_adapter_path={warmup_dir}",
+        f"--output_dir={output_dir}",
+        "--overwrite_output_dir=true",
+    ]
+    if max_steps > 0:
+        cmd.append(f"--max_steps={max_steps}")
+    _run_cmd(cmd)
+    data_volume.commit()
+    return {"status": "ok", "warmup_dir": warmup_dir, "output_dir": output_dir, "wall_s": round(time.time() - t0, 1)}
+
+
+@app.function(
+    image=halo_image,
+    gpu="H100",
+    memory=65536,
+    volumes={"/mnt/hf": hf_volume, "/mnt/data": data_volume},
+    secrets=[hf_secret],
+    timeout=18000,
+)
+def train_v11_sft(
+    warmup_dir: str = "/mnt/data/halo_audio_v11/checkpoints/gemma4-12b-audio-v11-warmup",
+    output_dir: str = "/mnt/data/halo_audio_v11/checkpoints/gemma4-12b-audio-v11-sft",
+    max_steps: int = -1,
+    skip_warmup: bool = False,
+) -> dict[str, Any]:
+    """Run full generalized v11 Stage 0 warmup + Stage 1 LoRA SFT inside stock halo:hopper-1.3.0."""
+    t0 = time.time()
+    Path("/tmp/hf_datasets").mkdir(parents=True, exist_ok=True)
+    Path("/tmp/halo_tmp").mkdir(parents=True, exist_ok=True)
+    if not skip_warmup:
+        _run_cmd(
+            [
+                "python",
+                "scripts/training/sft.py",
+                V11_WARMUP_CONFIG,
+                f"--output_dir={warmup_dir}",
+                "--overwrite_output_dir=true",
+            ]
+        )
+        data_volume.commit()
+    cmd = [
+        "python",
+        "scripts/training/sft.py",
+        V11_SFT_CONFIG,
+        f"--audio_stream_base_adapter_path={warmup_dir}",
+        f"--output_dir={output_dir}",
+        "--overwrite_output_dir=true",
+    ]
+    if max_steps > 0:
+        cmd.append(f"--max_steps={max_steps}")
+    _run_cmd(cmd)
+    data_volume.commit()
+    return {"status": "ok", "warmup_dir": warmup_dir, "output_dir": output_dir, "wall_s": round(time.time() - t0, 1)}
+
+
+@app.function(
+    image=halo_image,
+    gpu="H100",
+    memory=65536,
+    volumes={"/mnt/hf": hf_volume, "/mnt/data": data_volume},
+    secrets=[hf_secret],
+    timeout=21600,
+)
+def train_v11_grpo(
+    output_dir: str = "/mnt/data/halo_audio_v11/checkpoints/gemma4-12b-audio-v11-grpo",
+    max_steps: int = -1,
+) -> dict[str, Any]:
+    """Run full v11 Stage 2 native Halo on-policy Audio-Stream GRPO RL (NO DPO!)."""
+    t0 = time.time()
+    Path("/tmp/hf_datasets").mkdir(parents=True, exist_ok=True)
+    Path("/tmp/halo_tmp").mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "python",
+        "scripts/training/grpo/audio_stream_grpo.py",
+        V11_GRPO_CONFIG,
+        f"--output_dir={output_dir}",
+        "--overwrite_output_dir=true",
+    ]
+    if max_steps > 0:
+        cmd.append(f"--max_steps={max_steps}")
+    _run_cmd(cmd)
+    data_volume.commit()
+    return {"status": "ok", "output_dir": output_dir, "wall_s": round(time.time() - t0, 1)}
+
+
 @app.local_entrypoint()
 def main(
     action: str = "verify",
@@ -767,6 +890,21 @@ def main(
         if output_dir:
             kw_g["output_dir"] = output_dir
         print(train_v10b_grpo.remote(**kw_g), flush=True)
+    elif action == "v11_small_sft":
+        kw_11: dict[str, Any] = {"max_steps": max_steps}
+        if output_dir:
+            kw_11["output_dir"] = output_dir
+        print(train_v11_small_sft.remote(**kw_11), flush=True)
+    elif action == "v11_sft":
+        kw_11f: dict[str, Any] = {"max_steps": max_steps}
+        if output_dir:
+            kw_11f["output_dir"] = output_dir
+        print(train_v11_sft.remote(**kw_11f), flush=True)
+    elif action == "v11_grpo":
+        kw_11g: dict[str, Any] = {"max_steps": max_steps}
+        if output_dir:
+            kw_11g["output_dir"] = output_dir
+        print(train_v11_grpo.remote(**kw_11g), flush=True)
     elif action == "sft":
         kwargs: dict[str, Any] = {
             "max_steps": max_steps,

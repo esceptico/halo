@@ -1,4 +1,4 @@
-"""Live 200 ms streaming browser voice demo for Halo Gemma-4 12B (`v10b-grpo`) on Modal H100.
+"""Live 200 ms streaming browser voice demo for Halo Gemma-4 12B (`v11-grpo`) on Modal H100.
 
 Trained via native Halo SFT + native Halo on-policy Audio-Stream GRPO RL (no DPO) on real human & natural duplex audio.
 Deploy with a persistent URL (scales to zero after 10 min idle):
@@ -22,124 +22,74 @@ from competition.audio_sft.stream_compiler import GEMMA4_REVISION
 
 WAIT_TOKEN = "<unused0>"
 SAY_TOKEN = "<unused1>"
-MODEL_TAG = "v10b_grpo"
+MODEL_TAG = "v11_grpo_s40"
 V10B_ADAPTERS = [
-    "/mnt/data/halo_audio_v5/checkpoints/gemma4-12b-audio-v10-warmup",
-    "/mnt/data/halo_audio_v5/checkpoints/gemma4-12b-audio-v10-sft",
-    "/mnt/data/halo_audio_v5b/checkpoints/gemma4-12b-audio-v10b-sft",
-    "/mnt/data/halo_audio_v5b/checkpoints/gemma4-12b-audio-v10b-grpo",
+    "/mnt/data/halo_audio_v11/checkpoints/gemma4-12b-audio-v11-warmup",
+    "/mnt/data/halo_audio_v11/checkpoints/gemma4-12b-audio-v11-sft",
+    "/mnt/data/halo_audio_v11/checkpoints/gemma4-12b-audio-v11-grpo/checkpoint-40",
 ]
 
-DEFAULT_SYSTEM_PROMPT = (
-    "Listen continuously. Emit <wait> during silence, ambient noise, pauses, side-talk, or while the user is still speaking. "
-    "Emit <say> followed by a concise natural answer when addressed and the user has finished a turn. "
-    "Call a declared tool only when needed, and use only matching live tool responses."
-)
+DEFAULT_SYSTEM_PROMPT = "You are a helpful, natural real-time voice assistant."
 
-TRANSLATE_SYSTEM_TEMPLATE = (
-    "Listen continuously to English speech and translate it live into {lang}. "
-    "Emit <wait> during silence or incomplete phrases. "
-    "Emit <say> followed by the concise {lang} translation as soon as each clause or sentence is complete."
-)
-
-MODES: dict[str, dict[str, Any]] = {
-    "assistant": {
-        "label": "Voice Assistant",
-        "system_prompt": DEFAULT_SYSTEM_PROMPT,
-        "tool_declarations": None,
-    },
-    "translate_es": {
-        "label": "Live Translate (EN -> ES)",
-        "system_prompt": TRANSLATE_SYSTEM_TEMPLATE.format(lang="Spanish"),
-        "tool_declarations": [],
-    },
-    "translate_ru": {
-        "label": "Live Translate (EN -> RU)",
-        "system_prompt": TRANSLATE_SYSTEM_TEMPLATE.format(lang="Russian"),
-        "tool_declarations": [],
-    },
-    "translate_fr": {
-        "label": "Live Translate (EN -> FR)",
-        "system_prompt": TRANSLATE_SYSTEM_TEMPLATE.format(lang="French"),
-        "tool_declarations": [],
-    },
-}
-
-_ASSIGN_DEPT_TOOLS = [
-    '<|tool>declaration:assign_to_department{description:<|"|>Execute assign to department.<|"|>,parameters:{properties:{department:{description:<|"|>The department parameter.<|"|>,type:<|"|>STRING<|"|>},user_id:{description:<|"|>The user id parameter.<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>department<|"|>,<|"|>user_id<|"|>],type:<|"|>OBJECT<|"|>}}<tool|>',
-    '<|tool>declaration:add_venmo_payment_method{description:<|"|>Execute add venmo payment method.<|"|>,parameters:{properties:{details:{description:<|"|>The details parameter.<|"|>,type:<|"|>STRING<|"|>},payment_method_type:{description:<|"|>The payment method type parameter.<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>details<|"|>,<|"|>payment_method_type<|"|>],type:<|"|>OBJECT<|"|>}}<tool|>',
-    '<|tool>declaration:dataSorter_sortEntries{description:<|"|>Execute dataSorter sortEntries.<|"|>,parameters:{properties:{sortCriteria:{description:<|"|>The sortCriteria parameter.<|"|>,type:<|"|>ARRAY<|"|>}},required:[<|"|>sortCriteria<|"|>],type:<|"|>OBJECT<|"|>}}<tool|>',
+_RENT_BIKE_TOOLS = [
+    '<|tool>declaration:search_rentals{description:<|"|>Run search rentals.<|"|>,parameters:{properties:{bedrooms:{description:<|"|>bedrooms<|"|>,type:<|"|>STRING<|"|>},city:{description:<|"|>city<|"|>,type:<|"|>STRING<|"|>},max_price:{description:<|"|>max_price<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>city<|"|>,<|"|>bedrooms<|"|>,<|"|>max_price<|"|>],type:<|"|>OBJECT<|"|>}}<tool|>',
+    '<|tool>declaration:get_directions{description:<|"|>Run get directions.<|"|>,parameters:{properties:{dest:{description:<|"|>dest<|"|>,type:<|"|>STRING<|"|>},mode:{description:<|"|>mode<|"|>,type:<|"|>STRING<|"|>},origin:{description:<|"|>origin<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>origin<|"|>,<|"|>dest<|"|>,<|"|>mode<|"|>],type:<|"|>OBJECT<|"|>}}<tool|>',
 ]
 
-# 100% real human & natural duplex held-out clips from halo_audio_v5 eval splits (zero robotic TTS!)
+# Held-out v11 & real-audio demo presets (zero modes, plain or empty system prompts)
 PRESET_EXAMPLES: dict[str, dict[str, Any]] = {
+    "timespeak_stopwatch": {
+        "id": "timespeak_stopwatch",
+        "label": "TimeSpeak: Live Stopwatch (22s)",
+        "desc": "Held-out unseen voice: starts a stopwatch in speech and asks elapsed seconds mid-stream (hits exact elapsed seconds).",
+        "wav_path": "/mnt/data/halo_audio_v11_small/wavs/orpheus/orpheus_ts_sw_pitch_hook.wav",
+        "system_prompt": DEFAULT_SYSTEM_PROMPT,
+        "tool_declarations": [],
+        "bg": [],
+    },
+    "cuespeak_budget": {
+        "id": "cuespeak_budget",
+        "label": "CueSpeak: Live Budget Alert (20s)",
+        "desc": "Held-out unseen voice: sets an in-speech rule ('warn me if any item goes over $500') and reads expenses.",
+        "wav_path": "/mnt/data/halo_audio_v11_small/wavs/orpheus/orpheus_cue_budget_alert.wav",
+        "system_prompt": DEFAULT_SYSTEM_PROMPT,
+        "tool_declarations": [],
+        "bg": [],
+    },
+    "parallel_rent_bike": {
+        "id": "parallel_rent_bike",
+        "label": "Parallel Tools: Portland Rental + Bike (19s)",
+        "desc": "Held-out unseen voice: calls search_rentals mid-sentence, then get_directions in parallel while speaking.",
+        "wav_path": "/mnt/data/halo_audio_v11_small/wavs/orpheus/orpheus_par_rent_bike.wav",
+        "system_prompt": DEFAULT_SYSTEM_PROMPT,
+        "tool_declarations": _RENT_BIKE_TOOLS,
+        "bg": [],
+    },
+    "bt8k_hear_me": {
+        "id": "bt8k_hear_me",
+        "label": "8 kHz Bluetooth Mic (Empty Prompt)",
+        "desc": "Held-out 8 kHz Bluetooth HFP + breath-pop audio with EMPTY system prompt ('Hey, do you hear me? Capital of Norway?').",
+        "wav_path": "/mnt/data/halo_audio_v11_small/wavs/orpheus/orpheus_mc_eval_hear_bt.wav",
+        "system_prompt": "",
+        "tool_declarations": [],
+        "bg": [],
+    },
     "emilia_qa": {
         "id": "emilia_qa",
-        "label": "Natural QA (9.2s)",
-        "desc": "EmiliaDuplex official held_out: asks if redwood trees change color in fall; answers right after speech (~4.4s) and stays silent through trailing silence.",
+        "label": "Real EmiliaDuplex QA (9.2s)",
+        "desc": "Real human EmiliaDuplex held-out clip: asks if redwood trees change color in fall; answers and stays silent after.",
         "wav_path": "/mnt/data/halo_audio_v5/wavs/emilia_eval/emilia_qa_eval_p0000.wav",
-        "mode": "assistant",
-        "tool_declarations": None,
-        "bg": [],
-    },
-    "perit_2turn": {
-        "id": "perit_2turn",
-        "label": "Real Human 2-Turn Call (27.4s)",
-        "desc": "Perit unseen speaker pair (Amanda_Heather): genuine human multi-turn phone dialogue with natural turn-taking.",
-        "wav_path": "/mnt/data/halo_audio_v5/wavs/perit_eval/perit_eval_08_p003.wav",
-        "mode": "assistant",
-        "tool_declarations": None,
-        "bg": [],
-    },
-    "native_tool": {
-        "id": "native_tool",
-        "label": "Native Tool + Weave (14.4s)",
-        "desc": "EmiliaDuplex held_out native multi-tool: emits call:assign_to_department, receives live <|tool_response>, and weaves confirmation into speech.",
-        "wav_path": "/mnt/data/halo_audio_v5/wavs/tool_eval/emilia_tool_eval_0006.wav",
-        "mode": "assistant",
-        "tool_declarations": _ASSIGN_DEPT_TOOLS,
-        "bg": [
-            {
-                "tick": 50,
-                "raw_response": '<|tool_response>response:assign_to_department{department:<|"|>finance<|"|>,status:<|"|>assigned<|"|>,user_id:<|"|>JQA78Y<|"|>}<tool_response|>',
-                "display": "assign_to_department -> {user_id: JQA78Y, department: finance, status: assigned}",
-            }
-        ],
-    },
-    "translate_es": {
-        "id": "translate_es",
-        "label": "Live Translate EN->ES (10.4s)",
-        "desc": "Real human LibriSpeech test speaker streamed in Live Translate (EN -> ES) mode: emits incremental Spanish translations.",
-        "wav_path": "/mnt/data/halo_audio_v5/wavs/ls_eval/ls_neg_eval_0000.wav",
-        "mode": "translate_es",
+        "system_prompt": DEFAULT_SYSTEM_PROMPT,
         "tool_declarations": [],
-        "bg": [],
-    },
-    "restraint_speech": {
-        "id": "restraint_speech",
-        "label": "Restraint: Real Speech + Silence (13.2s)",
-        "desc": "Real human LibriSpeech narration followed by silence: expects 0 false triggers across the entire clip.",
-        "wav_path": "/mnt/data/halo_audio_v5/wavs/ls_eval/ls_neg_eval_0001.wav",
-        "mode": "assistant",
-        "tool_declarations": None,
-        "bg": [],
-    },
-    "silence_30s": {
-        "id": "silence_30s",
-        "label": "Open-Mic: 30s Pure Silence",
-        "desc": "150 ticks (30.0s) of pure digital silence: expects 0 false triggers (<unused0> on every tick).",
-        "wav_path": "/mnt/data/halo_audio_v5/wavs/open_mic/om_pure_sil_30s_00.wav",
-        "mode": "assistant",
-        "tool_declarations": None,
         "bg": [],
     },
     "room_noise_30s": {
         "id": "room_noise_30s",
         "label": "Open-Mic: 30s Room Noise",
-        "desc": "150 ticks (30.0s) of unseen ambient room noise: expects 0 false triggers (<unused0> on every tick).",
+        "desc": "150 ticks (30.0s) of unseen ambient room noise: expects 0 false triggers.",
         "wav_path": "/mnt/data/halo_audio_v5/wavs/open_mic/om_room_noise_30s_05.wav",
-        "mode": "assistant",
-        "tool_declarations": None,
+        "system_prompt": "",
+        "tool_declarations": [],
         "bg": [],
     },
 }
@@ -202,7 +152,7 @@ HTML_PAGE = r"""<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Halo Gemma-4 12B Full-Duplex Voice Stream (v10b-grpo)</title>
+<title>Halo Gemma-4 12B Full-Duplex Voice Stream (v11-grpo)</title>
 <style>
   :root {
     --bg: #0b0e14; --panel: #131823; --border: #232c3d; --text: #e6edf3;
@@ -253,29 +203,40 @@ HTML_PAGE = r"""<!doctype html>
 </head>
 <body>
 <div class="wrap">
-  <h1>Halo Gemma-4 12B Continuous Full-Duplex Audio (v10b-grpo)</h1>
-  <div class="sub">200 ms raw-audio ticks, native Halo SFT + on-policy Audio-Stream GRPO RL (no DPO), real-audio + noise-floor-invariant turn-taking, native multi-tool calling, live translation. Persistent 120s KV-cache on H100.</div>
+  <h1>Halo Gemma-4 12B Continuous Full-Duplex Audio (v11-grpo)</h1>
+  <div class="sub">200 ms raw-audio ticks, native Halo SFT + on-policy Audio-Stream GRPO RL (no DPO), real-audio + noise-floor-invariant turn-taking, in-speech rules (CueSpeak), live elapsed time (TimeSpeak), and parallel native tool calling. Persistent 120s KV-cache on H100.</div>
 
   <div class="card">
     <div class="row">
       <button id="btnStart">Start Listening</button>
       <button id="btnStop" class="stop" disabled>Stop</button>
       <button id="btnReset" class="secondary">Reset Stream</button>
-      <select id="modeSelect" title="Live Mic Mode">
-        <option value="assistant">Mode: Voice Assistant</option>
-        <option value="translate_es">Mode: Live Translate (EN -&gt; ES)</option>
-        <option value="translate_ru">Mode: Live Translate (EN -&gt; RU)</option>
-        <option value="translate_fr">Mode: Live Translate (EN -&gt; FR)</option>
-      </select>
+      <button id="btnPlayback" class="secondary" title="Play the exact 16 kHz PCM the H100 server received">Hear Server Audio</button>
+      <button id="btnTranscribe" class="secondary" title="Ask Gemma-4 non-streaming what it heard in your last recording">What Did Model Hear?</button>
       <span id="status" class="badge">idle</span>
       <span id="clock" class="badge">0.0s | 0 ticks</span>
       <span id="lat" class="badge">lat: -</span>
+      <span id="srvRms" class="badge">rms: -</span>
     </div>
-    <div class="row" style="margin-top:12px;">
+    <div class="row" style="margin-top:10px;">
+      <span style="font-size:12px;color:var(--muted);">Microphone</span>
+      <select id="micSelect" style="flex:1;min-width:220px;" title="Select microphone input device">
+        <option value="">Default microphone (click Refresh Mics to list all)</option>
+      </select>
+      <button id="btnRefreshMics" class="secondary">Refresh Mics</button>
+      <label class="chk"><input type="checkbox" id="chkHighPass" checked /> 85 Hz pop filter</label>
+      <label class="chk"><input type="checkbox" id="chkRawMic" checked /> Raw mic (no browser noise-gate)</label>
+    </div>
+    <div id="micWarn" style="display:none;margin-top:8px;padding:8px 10px;border-radius:6px;background:#2b1d0c;border:1px solid #9e6a03;font-size:12px;color:#f2cc60;"></div>
+    <div class="row" style="margin-top:10px;">
       <span style="font-size:12px;color:var(--muted);">Mic level</span>
       <div class="meter-wrap"><div id="meter" class="meter-bar"></div></div>
       <label class="chk"><input type="checkbox" id="chkTts" /> Speak replies aloud</label>
       <label class="chk"><input type="checkbox" id="chkAutoReset" /> Auto-reset after reply</label>
+    </div>
+    <div style="margin-top:10px;">
+      <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px;">System Prompt (free-form — applied on Start / Reset)</div>
+      <textarea id="sysPrompt" rows="2" style="width:100%;background:#0d1117;border:1px solid var(--border);color:var(--text);border-radius:8px;padding:8px 10px;font-size:12.5px;font-family:inherit;resize:vertical;">You are a helpful, natural real-time voice assistant.</textarea>
     </div>
     <div class="probs">
       <div class="pbox"><div class="lbl">Wait (&lt;unused0&gt;)</div><div class="val" id="pWait">-</div><div class="pbar"><div id="bWait" style="background:#58a6ff"></div></div></div>
@@ -387,9 +348,121 @@ function speakAloud(text) {
   } catch (e) { speakingTts = false; }
 }
 
+const WORKLET_CODE = `
+class PcmCaptureProcessor extends AudioWorkletProcessor {
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (ch && ch.length) {
+      this.port.postMessage(new Float32Array(ch));
+    }
+    return true;
+  }
+}
+registerProcessor("pcm-capture", PcmCaptureProcessor);
+`;
+
+async function refreshMicList(requestPerm = false) {
+  try {
+    if (requestPerm) {
+      const tmp = await navigator.mediaDevices.getUserMedia({ audio: true });
+      tmp.getTracks().forEach(t => t.stop());
+    }
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    const mics = devs.filter(d => d.kind === "audioinput");
+    const sel = $("micSelect");
+    const prev = sel.value;
+    sel.innerHTML = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = mics.length ? "System default microphone" : "Default microphone (grant permission first)";
+    sel.appendChild(defOpt);
+    let preferredId = "";
+    for (const m of mics) {
+      const opt = document.createElement("option");
+      opt.value = m.deviceId;
+      const lbl = m.label || `Microphone (${m.deviceId.slice(0, 8)})`;
+      opt.textContent = lbl;
+      sel.appendChild(opt);
+      // Prefer built-in / USB wideband mic over Bluetooth HFP AirPods by default
+      if (!preferredId && /macbook|built-in|usb|scarlett|shure|blue|rode|studio/i.test(lbl) && !/airpods|bluetooth|hands-free/i.test(lbl)) {
+        preferredId = m.deviceId;
+      }
+    }
+    if (prev && mics.some(m => m.deviceId === prev)) sel.value = prev;
+    else if (preferredId) sel.value = preferredId;
+    checkBluetoothWarning();
+  } catch (e) {
+    setStatus("mic list error: " + e.message);
+  }
+}
+
+function checkBluetoothWarning() {
+  const sel = $("micSelect");
+  const txt = sel.options[sel.selectedIndex]?.textContent || "";
+  const warn = $("micWarn");
+  if (/airpods|bluetooth|hands-free|headset/i.test(txt)) {
+    warn.style.display = "block";
+    warn.textContent = `Heads up: "${txt}" uses Bluetooth HFP (8 kHz phone-call quality on macOS). Switch to MacBook Pro Microphone or a wired/USB mic above for clean 16 kHz audio.`;
+  } else {
+    warn.style.display = "none";
+  }
+}
+
+function handlePcmFrame(raw) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  let sumSq = 0;
+  for (let i = 0; i < raw.length; i++) sumSq += raw[i] * raw[i];
+  const rms = Math.sqrt(sumSq / raw.length);
+  $("meter").style.width = Math.min(100, Math.round(rms * 450)) + "%";
+
+  const ds = downsample(raw, audioCtx.sampleRate, TARGET_SR);
+  for (let i = 0; i < ds.length; i++) {
+    pcmQueue.push(speakingTts ? 0 : ds[i]);
+  }
+  while (pcmQueue.length >= TICK_SAMPLES) {
+    const chunk = pcmQueue.splice(0, TICK_SAMPLES);
+    const i16 = new Int16Array(TICK_SAMPLES);
+    for (let i = 0; i < TICK_SAMPLES; i++) {
+      const s = Math.max(-1, Math.min(1, chunk[i]));
+      i16[i] = s < 0 ? s * 32768 : s * 32767;
+    }
+    ws.send(i16.buffer);
+  }
+}
+
 async function startListening() {
   stopListening(true);
   $("btnStart").disabled = true;
+  setStatus("requesting mic...");
+  let activeLabel = "";
+  try {
+    const rawMic = $("chkRawMic").checked;
+    const chosenId = $("micSelect").value;
+    const audioConstraints = {
+      echoCancellation: !rawMic,
+      noiseSuppression: !rawMic,
+      autoGainControl: !rawMic,
+      channelCount: 1,
+    };
+    if (chosenId) audioConstraints.deviceId = { exact: chosenId };
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+    const track = mediaStream.getAudioTracks()[0];
+    activeLabel = track ? track.label : "";
+    const settings = track && track.getSettings ? track.getSettings() : {};
+    await refreshMicList(false);
+    if (track && settings.deviceId) $("micSelect").value = settings.deviceId;
+    checkBluetoothWarning();
+
+    // Open AudioContext at hardware native rate (usually 48 kHz) then cleanly downsample — avoids OS SCO/16k fallback!
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+    appendFeed("tool", "MIC ACTIVE", `${activeLabel || "default"} | native=${audioCtx.sampleRate} Hz | ch=${settings.channelCount || 1}`);
+  } catch (err) {
+    setStatus("mic error: " + err.message);
+    stopListening();
+    return;
+  }
+
   setStatus("connecting...");
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   ws = new WebSocket(`${proto}//${location.host}/ws`);
@@ -397,44 +470,52 @@ async function startListening() {
   attachWsHandlers(ws);
 
   ws.onopen = async () => {
-    ws.send(JSON.stringify({ type: "configure", mode: $("modeSelect").value }));
+    ws.send(JSON.stringify({ type: "configure", system_prompt: $("sysPrompt").value }));
     try {
-      mediaStream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
-      });
-      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === "suspended") await audioCtx.resume();
       const src = audioCtx.createMediaStreamSource(mediaStream);
-      procNode = audioCtx.createScriptProcessor(4096, 1, 1);
+      let head = src;
+      if ($("chkHighPass").checked) {
+        const hp = audioCtx.createBiquadFilter();
+        hp.type = "highpass";
+        hp.frequency.value = 85;
+        hp.Q.value = 0.707;
+        head.connect(hp);
+        head = hp;
+      }
+      // Anti-aliasing low-pass at 7.5 kHz before 16 kHz decimation!
+      if (audioCtx.sampleRate > TARGET_SR) {
+        const lp = audioCtx.createBiquadFilter();
+        lp.type = "lowpass";
+        lp.frequency.value = 7500;
+        lp.Q.value = 0.707;
+        head.connect(lp);
+        head = lp;
+      }
+      const silentGain = audioCtx.createGain();
+      silentGain.gain.value = 0.0;
       pcmQueue = [];
 
-      procNode.onaudioprocess = (ev) => {
-        if (!ws || ws.readyState !== WebSocket.OPEN) return;
-        const raw = ev.inputBuffer.getChannelData(0);
-        let sumSq = 0;
-        for (let i = 0; i < raw.length; i++) sumSq += raw[i] * raw[i];
-        const rms = Math.sqrt(sumSq / raw.length);
-        $("meter").style.width = Math.min(100, Math.round(rms * 450)) + "%";
-
-        const ds = downsample(raw, audioCtx.sampleRate, TARGET_SR);
-        for (let i = 0; i < ds.length; i++) {
-          pcmQueue.push(speakingTts ? 0 : ds[i]);
-        }
-        while (pcmQueue.length >= TICK_SAMPLES) {
-          const chunk = pcmQueue.splice(0, TICK_SAMPLES);
-          const i16 = new Int16Array(TICK_SAMPLES);
-          for (let i = 0; i < TICK_SAMPLES; i++) {
-            const s = Math.max(-1, Math.min(1, chunk[i]));
-            i16[i] = s < 0 ? s * 32768 : s * 32767;
-          }
-          ws.send(i16.buffer);
-        }
-      };
-      src.connect(procNode);
-      procNode.connect(audioCtx.destination);
-      setStatus("listening (200ms)", true);
+      if (audioCtx.audioWorklet) {
+        const blobUrl = URL.createObjectURL(new Blob([WORKLET_CODE], { type: "application/javascript" }));
+        await audioCtx.audioWorklet.addModule(blobUrl);
+        URL.revokeObjectURL(blobUrl);
+        procNode = new AudioWorkletNode(audioCtx, "pcm-capture");
+        procNode.port.onmessage = (ev) => handlePcmFrame(ev.data);
+        head.connect(procNode);
+        procNode.connect(silentGain);
+        silentGain.connect(audioCtx.destination);
+      } else {
+        procNode = audioCtx.createScriptProcessor(2048, 1, 1);
+        procNode.onaudioprocess = (ev) => handlePcmFrame(ev.inputBuffer.getChannelData(0));
+        head.connect(procNode);
+        procNode.connect(silentGain);
+        silentGain.connect(audioCtx.destination);
+      }
+      setStatus(`listening (${audioCtx.sampleRate}Hz -> 16k)`, true);
       $("btnStop").disabled = false;
     } catch (err) {
-      setStatus("mic error: " + err.message);
+      setStatus("audio error: " + err.message);
       stopListening();
     }
   };
@@ -460,7 +541,13 @@ function attachWsHandlers(sock) {
     if (d.type === "reset_ok" || d.type === "configured") {
       $("ticks").innerHTML = "";
       $("clock").textContent = "0.0s | 0 ticks";
-      appendFeed("tool", "SYSTEM", d.type === "configured" ? `Mode set: ${d.mode}` : "Stream KV-cache reset.");
+      appendFeed(
+        "tool",
+        "SYSTEM",
+        d.type === "configured"
+          ? `System prompt: ${d.system_prompt ? '"' + d.system_prompt + '"' : "(empty)"}`
+          : "Stream KV-cache reset."
+      );
       return;
     }
     if (d.type === "tool_queued") {
@@ -470,6 +557,7 @@ function attachWsHandlers(sock) {
     if (d.type === "tick") {
       $("clock").textContent = `${(d.tick_count * 0.2).toFixed(1)}s | ${d.tick_count} ticks`;
       $("lat").textContent = `lat: ${d.latency_ms} ms`;
+      if (d.rms !== undefined) $("srvRms").textContent = `rms: ${d.rms.toFixed(4)}`;
       $("pWait").textContent = (d.probs.wait * 100).toFixed(1) + "%";
       $("pSay").textContent = (d.probs.say * 100).toFixed(1) + "%";
       $("pCall").textContent = (d.probs.call * 100).toFixed(1) + "%";
@@ -528,7 +616,7 @@ async function runPreset(ex) {
   attachWsHandlers(ws);
 
   ws.onopen = () => {
-    ws.send(JSON.stringify({ type: "configure", mode: ex.mode || "assistant", preset_id: ex.id }));
+    ws.send(JSON.stringify({ type: "configure", preset_id: ex.id }));
     setStatus(`playing ${ex.id} (200ms)`, true);
     appendFeed("tool", "PRESET", `${ex.label} — ${ex.desc}`);
     presetAudioSrc = audioCtx.createBufferSource();
@@ -597,7 +685,7 @@ function resetStream() {
   reqCounter = 0;
   $("toolReqId").value = "r1";
   if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: "configure", mode: $("modeSelect").value }));
+    ws.send(JSON.stringify({ type: "configure", system_prompt: $("sysPrompt").value }));
   } else {
     $("ticks").innerHTML = "";
     $("feed").innerHTML = "";
@@ -613,12 +701,40 @@ function injectTool() {
   $("toolText").value = "";
 }
 
+async function playServerAudio() {
+  try {
+    const resp = await fetch("/debug/last_audio.wav?t=" + Date.now());
+    if (!resp.ok) { appendFeed("tool", "DEBUG", "No recorded audio yet."); return; }
+    const buf = await resp.arrayBuffer();
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const dec = await ctx.decodeAudioData(buf);
+    const src = ctx.createBufferSource();
+    src.buffer = dec;
+    src.connect(ctx.destination);
+    src.start();
+    appendFeed("tool", "DEBUG PLAYBACK", `Playing ${dec.duration.toFixed(1)}s of exact 16 kHz audio received by server.`);
+  } catch (e) { appendFeed("tool", "DEBUG", "Playback error: " + e.message); }
+}
+
+async function checkModelHeard() {
+  appendFeed("tool", "DEBUG", "Asking model (non-streaming) to transcribe & answer your last recording...");
+  try {
+    const resp = await fetch("/debug/diagnose_last");
+    const d = await resp.json();
+    appendFeed("tool", "SERVER DIAGNOSIS", JSON.stringify(d));
+  } catch (e) { appendFeed("tool", "DEBUG", "Diagnose error: " + e.message); }
+}
+
 $("btnStart").onclick = startListening;
 $("btnStop").onclick = () => stopListening(true);
 $("btnReset").onclick = resetStream;
+$("btnRefreshMics").onclick = () => refreshMicList(true);
+$("micSelect").onchange = checkBluetoothWarning;
+$("btnPlayback").onclick = playServerAudio;
+$("btnTranscribe").onclick = checkModelHeard;
 $("btnInject").onclick = injectTool;
-$("modeSelect").onchange = () => { if (ws && ws.readyState === WebSocket.OPEN) resetStream(); };
 $("toolText").addEventListener("keydown", (e) => { if (e.key === "Enter") injectTool(); });
+refreshMicList(false);
 </script>
 </body>
 </html>
@@ -627,7 +743,7 @@ $("toolText").addEventListener("keydown", (e) => { if (e.key === "Enter") inject
 
 @app.cls(
     image=demo_image,
-    gpu="H100",
+    gpu=["H100", "A100-80GB", "L40S", "A100-40GB"],
     memory=65536,
     volumes={"/mnt/hf": hf_volume, "/mnt/data": data_volume},
     secrets=[hf_secret],
@@ -677,10 +793,12 @@ class VoiceStreamServer:
         self.audio_token_id = AUDIO_TOKEN_ID
         self.audio_tokens_per_tick = AUDIO_TOKENS_PER_TICK
         self.gpu_lock = asyncio.Lock()
+        self.last_mic_chunks: list[Any] = []
+        self.last_mic_stats: list[tuple[int, float, float, float]] = []
 
         # Pre-cache default mode prefix and warm up CUDA kernels on 1 dummy 200ms silence tick
         dummy = np.zeros(3200, dtype=np.float32)
-        state = self._new_state(mode="assistant")
+        state = self._new_state()
         self._step_tick_sync(state, dummy)
         print(f"[demo] Model ({MODEL_TAG}) + CUDA warmup ready in {time.monotonic() - t0:.1f}s", flush=True)
 
@@ -700,18 +818,20 @@ class VoiceStreamServer:
             self._prefix_cache[key] = cached
         return cached
 
-    def _new_state(self, *, mode: str = "assistant", preset_id: str | None = None) -> dict[str, Any]:
-        mode_cfg = MODES.get(mode, MODES["assistant"])
-        sys_prompt = mode_cfg["system_prompt"]
-        tool_decls = mode_cfg["tool_declarations"]
+    def _new_state(
+        self, *, preset_id: str | None = None, system_prompt: str | None = None
+    ) -> dict[str, Any]:
+        sys_prompt = DEFAULT_SYSTEM_PROMPT if system_prompt is None else system_prompt
+        tool_decls: list[str] = []
         if preset_id and preset_id in PRESET_EXAMPLES:
             ex = PRESET_EXAMPLES[preset_id]
-            ex_mode = MODES.get(ex.get("mode", "assistant"), MODES["assistant"])
-            sys_prompt = ex_mode["system_prompt"]
-            tool_decls = ex.get("tool_declarations", ex_mode["tool_declarations"])
+            if system_prompt is None:
+                sys_prompt = str(ex.get("system_prompt", DEFAULT_SYSTEM_PROMPT))
+            tool_decls = list(ex.get("tool_declarations") or [])
         prefix_ids = self._get_prefix_ids(sys_prompt, tool_decls)
         return {
-            "mode": mode,
+            "system_prompt": sys_prompt,
+            "is_preset": bool(preset_id),
             "prefix_ids": prefix_ids,
             "past_kv": None,
             "pending_tokens": list(prefix_ids),
@@ -720,6 +840,7 @@ class VoiceStreamServer:
         }
 
     def _step_tick_sync(self, state: dict[str, Any], pcm_f32: Any, max_new_tokens: int = 128) -> dict[str, Any]:
+        import numpy as np
         import torch
 
         from halo.data.audio_stream_rewards import parse_stream_actions
@@ -728,6 +849,8 @@ class VoiceStreamServer:
         device = "cuda:0"
         fe = self.processor.feature_extractor
         tok = self.processor.tokenizer
+        tick_rms = float(np.sqrt(np.mean(np.square(pcm_f32))))
+        tick_peak = float(np.max(np.abs(pcm_f32)))
 
         # Keep continuous 120s context (600 ticks) before resetting KV-cache
         if state["tick_count"] >= 600:
@@ -768,6 +891,19 @@ class VoiceStreamServer:
 
             probs = {"wait": round(probs3[0], 4), "say": round(probs3[1], 4), "call": round(probs3[2], 4)}
 
+            if not state.get("is_preset"):
+                self.last_mic_chunks.append(pcm_f32.copy())
+                self.last_mic_stats.append((state["tick_count"], tick_rms, tick_peak, probs["say"]))
+                if len(self.last_mic_chunks) > 225:
+                    self.last_mic_chunks.pop(0)
+                    self.last_mic_stats.pop(0)
+                if state["tick_count"] % 5 == 0 or probs["say"] > 0.05 or next_tok != self.wait_id:
+                    print(
+                        f"[mic t={state['tick_count']*0.2:4.1f}s] rms={tick_rms:.4f} peak={tick_peak:.3f} "
+                        f"p_wait={probs['wait']:.3f} p_say={probs['say']:.3f} p_call={probs['call']:.3f}",
+                        flush=True,
+                    )
+
             if next_tok == self.wait_id:
                 state["pending_tokens"] = [self.wait_id]
                 return {
@@ -775,6 +911,7 @@ class VoiceStreamServer:
                     "kind": "wait",
                     "tick_count": state["tick_count"],
                     "latency_ms": round((time.monotonic() - t0) * 1000, 1),
+                    "rms": round(tick_rms, 5),
                     "probs": probs,
                 }
 
@@ -818,6 +955,7 @@ class VoiceStreamServer:
                 "raw_text": raw_text,
                 "tick_count": state["tick_count"],
                 "latency_ms": latency_ms,
+                "rms": round(tick_rms, 5),
                 "probs": probs,
             }
 
@@ -830,7 +968,44 @@ class VoiceStreamServer:
             "raw_text": raw_text,
             "tick_count": state["tick_count"],
             "latency_ms": latency_ms,
+            "rms": round(tick_rms, 5),
             "probs": probs,
+        }
+
+    def _diagnose_last_sync(self) -> dict[str, Any]:
+        import numpy as np
+        import torch
+
+        if not self.last_mic_chunks:
+            return {"error": "No mic audio captured yet"}
+        pcm = np.concatenate(self.last_mic_chunks).astype(np.float32)
+        rms_vals = [x[1] for x in self.last_mic_stats]
+        peak_vals = [x[2] for x in self.last_mic_stats]
+        psay_vals = [x[3] for x in self.last_mic_stats]
+        msgs = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "audio", "audio": pcm},
+                    {"type": "text", "text": "Transcribe verbatim what you hear in this audio, including noise or silence."},
+                ],
+            }
+        ]
+        inp = self.processor.apply_chat_template(
+            msgs, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt"
+        ).to("cuda:0")
+        with torch.inference_mode():
+            out = self.model.generate(**inp, max_new_tokens=96, do_sample=False)
+        gen = out[0, inp["input_ids"].shape[1] :]
+        heard = self.processor.tokenizer.decode(gen, skip_special_tokens=True).strip()
+        return {
+            "dur_s": round(len(pcm) / 16000.0, 2),
+            "rms_p10_floor": round(float(np.percentile(rms_vals, 10)), 5),
+            "rms_median": round(float(np.median(rms_vals)), 5),
+            "rms_max": round(float(max(rms_vals)), 5),
+            "peak_max": round(float(max(peak_vals)), 4),
+            "max_p_say": round(float(max(psay_vals)), 4),
+            "gemma_hears": heard,
         }
 
     @modal.asgi_app()
@@ -841,7 +1016,7 @@ class VoiceStreamServer:
 
         from competition.audio_sft.stream_compiler import native_tool_response
 
-        api = FastAPI(title="Halo Gemma-4 12B Voice Stream Demo (v10b-grpo)")
+        api = FastAPI(title="Halo Gemma-4 12B Voice Stream Demo (v11-grpo)")
 
         @api.get("/")
         async def index() -> HTMLResponse:
@@ -854,7 +1029,7 @@ class VoiceStreamServer:
                     "id": v["id"],
                     "label": v["label"],
                     "desc": v["desc"],
-                    "mode": v.get("mode", "assistant"),
+                    "system_prompt": v.get("system_prompt", DEFAULT_SYSTEM_PROMPT),
                     "bg": v["bg"],
                 }
                 for v in PRESET_EXAMPLES.values()
@@ -867,6 +1042,30 @@ class VoiceStreamServer:
                 raise HTTPException(status_code=404, detail="Example WAV not found")
             return FileResponse(item["wav_path"], media_type="audio/wav")
 
+        @api.get("/debug/last_audio.wav")
+        async def debug_last_audio():
+            import io
+            import wave
+
+            from fastapi.responses import Response
+
+            if not self.last_mic_chunks:
+                raise HTTPException(status_code=404, detail="No mic audio yet")
+            pcm = np.concatenate(self.last_mic_chunks)
+            i16 = np.clip(pcm * 32767.0, -32768, 32767).astype(np.int16)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(i16.tobytes())
+            return Response(content=buf.getvalue(), media_type="audio/wav")
+
+        @api.get("/debug/diagnose_last")
+        async def debug_diagnose_last() -> dict[str, Any]:
+            async with self.gpu_lock:
+                return await asyncio.to_thread(self._diagnose_last_sync)
+
         @api.get("/health")
         async def health() -> dict[str, Any]:
             return {
@@ -875,14 +1074,13 @@ class VoiceStreamServer:
                 "wait_token": WAIT_TOKEN,
                 "say_token": SAY_TOKEN,
                 "tick_ms": 200,
-                "modes": list(MODES.keys()),
                 "n_presets": len(PRESET_EXAMPLES),
             }
 
         @api.websocket("/ws")
         async def ws_endpoint(ws: WebSocket) -> None:
             await ws.accept()
-            state = self._new_state(mode="assistant")
+            state = self._new_state()
             try:
                 while True:
                     msg = await ws.receive()
@@ -892,13 +1090,19 @@ class VoiceStreamServer:
                         payload = json.loads(msg["text"])
                         ptype = payload.get("type")
                         if ptype == "reset":
-                            state = self._new_state(mode=state["mode"])
+                            state = self._new_state(system_prompt=state.get("system_prompt"))
                             await ws.send_json({"type": "reset_ok"})
                         elif ptype == "configure":
-                            req_mode = str(payload.get("mode", "assistant"))
                             preset_id = payload.get("preset_id")
-                            state = self._new_state(mode=req_mode, preset_id=preset_id)
-                            await ws.send_json({"type": "configured", "mode": req_mode})
+                            custom_sp = payload.get("system_prompt")
+                            if not preset_id:
+                                self.last_mic_chunks.clear()
+                                self.last_mic_stats.clear()
+                            state = self._new_state(
+                                preset_id=preset_id,
+                                system_prompt=str(custom_sp) if custom_sp is not None else None,
+                            )
+                            await ws.send_json({"type": "configured", "system_prompt": state["system_prompt"]})
                         elif ptype == "inject_raw_tool_response":
                             raw_resp = str(payload.get("raw_response", "")).strip()
                             disp = str(payload.get("display", raw_resp)).strip()
