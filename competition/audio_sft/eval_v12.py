@@ -137,8 +137,15 @@ def _eval_unseen_prompts_strict(model: Any, processor: Any, manifest: Path) -> d
     n_resp = 0
     n_comp = 0
     for name, prompt in UNSEEN_FREEFORM_PROMPTS:
+        rec = copilot_rec if name == "interview_copilot" else single_rec
         pcm = copilot_pcm if name == "interview_copilot" else single_pcm
-        preds = _rollout_full_trace(model, processor, pcm, system_prompt=prompt, tool_declarations=[])
+        preds = _rollout_full_trace(
+            model,
+            processor,
+            pcm,
+            system_prompt=prompt,
+            tool_declarations=rec.get("tool_declarations", []),
+        )
         sc = score_unseen_prompt_compliance(name, preds)
         n_resp += int(sc["responded"])
         n_comp += int(sc["compliant"])

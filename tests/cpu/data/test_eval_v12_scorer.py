@@ -351,5 +351,56 @@ def test_unseen_prompt_compliance_rejects_english_on_all_foreign_and_style_promp
         score_unseen_prompt_compliance("unknown_prompt", eng)
 
 
+def test_delegate_free_text_query_arg_groups_and_forbid() -> None:
+    delegate_decl = format_gemma_tool_declaration(
+        "delegate",
+        "Start, update, or cancel background work.",
+        {"query": {"type": "STRING", "description": "The background request, including any update or cancellation."}},
+        ["query"],
+    )
+    rec = {
+        "clip_id": "fix_delegate_v13",
+        "slice": "delegate_complex",
+        "tool_declarations": [delegate_decl],
+        "eval_spec": {
+            "expected_events": [
+                {
+                    "kind": "tool",
+                    "t_min": 4.0,
+                    "t_max": 6.0,
+                    "tool_name": "delegate",
+                    "arg_must_match_groups": {"query": [[r"\btampa\b"], [r"\b200\b"]]},
+                    "arg_forbid_substrings": {"query": ["miami"]},
+                },
+                {
+                    "kind": "say",
+                    "t_min": 8.0,
+                    "t_max": 10.0,
+                    "must_match_groups": [[r"\btampa\b"]],
+                },
+            ]
+        },
+    }
+    good = [
+        {"t_s": 5.0, "kind": "tool", "raw": format_gemma_tool_call("delegate", {"query": "Cancel prior search; find Tampa hotels under $200"})},
+        {"t_s": 8.8, "kind": "say", "text": "Found a Tampa hotel for $185 a night."},
+    ]
+    assert score_v12_clip(rec, good)["passed"]
+
+    # Wrong city / forbidden substring fails
+    bad_city = [
+        {"t_s": 5.0, "kind": "tool", "raw": format_gemma_tool_call("delegate", {"query": "Find Miami hotels under $200"})},
+        good[1],
+    ]
+    assert not score_v12_clip(rec, bad_city)["passed"]
+
+    # Dropped required entity group ($200) fails
+    dropped_budget = [
+        {"t_s": 5.0, "kind": "tool", "raw": format_gemma_tool_call("delegate", {"query": "Find Tampa hotels"})},
+        good[1],
+    ]
+    assert not score_v12_clip(rec, dropped_budget)["passed"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

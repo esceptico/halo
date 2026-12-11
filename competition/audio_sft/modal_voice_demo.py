@@ -1,6 +1,8 @@
-"""Live 200 ms streaming browser voice demo for Halo Gemma-4 12B (`v12_v2-sft`) on Modal H100.
+"""Live 200 ms streaming browser voice demo for Halo Gemma-4 12B (`v13-sft`) on Modal H100.
 
-Trained via pure native Halo SFT (NO GRPO, NO DPO) on verified real-human & Orpheus-3B full-duplex audio.
+Strictly 3 native actions (wait / say / call:delegate{query}) trained via pure native Halo SFT
+(NO GRPO, NO DPO) on verified real-human & Orpheus-3B full-duplex audio, wired to a real async
+big model behind `call:delegate{query}`.
 Deploy with a persistent URL (scales to zero after 10 min idle):
   modal deploy competition/audio_sft/modal_voice_demo.py
 """
@@ -8,72 +10,63 @@ Deploy with a persistent URL (scales to zero after 10 min idle):
 # ruff: noqa: PLC0415, T201
 
 import asyncio
+import contextlib
 import json
+import os
 import re
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
 import modal
 
-from competition.audio_sft.modal_stream_v3 import MODEL_ID, REPO_ROOT, data_volume, hf_volume
-from competition.audio_sft.modal_stream_v6 import _secrets
+from competition.audio_sft.modal_stream_v3 import MODEL_ID, REPO_ROOT, _load_hf_secret, data_volume, hf_volume
 from competition.audio_sft.stream_compiler import GEMMA4_REVISION
 
 WAIT_TOKEN = "<unused0>"
 SAY_TOKEN = "<unused1>"
-MODEL_TAG = "v12_v2_sft_ep2"
+MODEL_TAG = "v13_sft_ep2"
 V10B_ADAPTERS = [
-    "/mnt/data/halo_audio_v12_v2/checkpoints/gemma4-12b-audio-v12-v2-warmup",
-    "/mnt/data/halo_audio_v12_v2/checkpoints/gemma4-12b-audio-v12-v2-sft/checkpoint-420",
+    "/mnt/data/halo_audio_v13/checkpoints/gemma4-12b-audio-v13-warmup",
+    "/mnt/data/halo_audio_v13/checkpoints/gemma4-12b-audio-v13-sft",
 ]
 
 DEFAULT_SYSTEM_PROMPT = "You are a helpful, natural real-time voice assistant."
 
-_DEMO_BOSTON_TOOLS = [
-    '<|tool>declaration:get_weather{description:<|"|>Get the weather forecast for a city and day.<|"|>,parameters:{properties:{city:{description:<|"|>City name<|"|>,type:<|"|>STRING<|"|>},day:{description:<|"|>Day such as today, tomorrow, or weekday<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>city<|"|>],type:<|"|>OBJECT<|"|>}}<tool|>',
-    '<|tool>declaration:check_hours{description:<|"|>Check opening hours for a venue or branch.<|"|>,parameters:{properties:{venue:{description:<|"|>Venue name<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>venue<|"|>],type:<|"|>OBJECT<|"|>}}<tool|>',
-]
-_DEMO_DELEGATE_TOOLS = [
-    '<|tool>declaration:delegate{description:<|"|>Start an asynchronous background research or coding task.<|"|>,parameters:{properties:{task:{description:<|"|>Clear description of the background task<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>task<|"|>],type:<|"|>OBJECT<|"|>}}<tool|>',
-]
-
-# Held-out v12_v2 & real-audio demo presets (zero modes, general free-form system prompts)
+# Held-out v13 & real-audio demo presets (strictly 3 actions: wait / say / call:delegate{query})
 PRESET_EXAMPLES: dict[str, dict[str, Any]] = {
+    "delegate_seattle_flat": {
+        "id": "delegate_seattle_flat",
+        "label": "Delegate: Find Seattle Flat (16s)",
+        "desc": "Held-out unseen voice: delegates apartment search via call:delegate{query} to the live async big model, then reports back.",
+        "wav_path": "/mnt/data/halo_audio_v12_v2/wavs/orpheus/v12v2_ht_eval_eval_seattle_flat.wav",
+        "system_prompt": DEFAULT_SYSTEM_PROMPT,
+        "bg": [],
+    },
+    "delegate_barge_in": {
+        "id": "delegate_barge_in",
+        "label": "Barge-In Redirect: Miami -> Tampa (20s)",
+        "desc": "Held-out unseen voice: starts delegating Miami hotels, user interrupts to switch to Tampa under $200, model redirects via delegate.",
+        "wav_path": "/mnt/data/halo_audio_v12_v2/wavs/orpheus/v12v2_bi_eval_eval_bi_hotel.wav",
+        "system_prompt": DEFAULT_SYSTEM_PROMPT,
+        "bg": [],
+    },
+    "delegate_async_chat": {
+        "id": "delegate_async_chat",
+        "label": "Async Delegate + Live Chat (16s)",
+        "desc": "Held-out unseen voice: delegates SQLite vs Redis comparison to the live big model, answers Redis port 6379 while it runs, then reports back.",
+        "wav_path": "/mnt/data/halo_audio_v12_v2/wavs/orpheus/v12v2_del_eval_eval_del_ok.wav",
+        "system_prompt": DEFAULT_SYSTEM_PROMPT,
+        "bg": [],
+    },
     "interview_copilot": {
         "id": "interview_copilot",
         "label": "2-Person Call Copilot (19s)",
         "desc": "Held-out 2-voice interview call: stays silent during small talk, suggests a crisp reply when asked a question.",
         "wav_path": "/mnt/data/halo_audio_v12_v2/wavs/orpheus/v12v2_cop_eval_eval_call_interview.wav",
         "system_prompt": "You are listening to my live job interview call. When the interviewer asks me a question, suggest a crisp one-sentence reply.",
-        "tool_declarations": [],
-        "bg": [],
-    },
-    "async_delegation": {
-        "id": "async_delegation",
-        "label": "Async Background Delegation (16s)",
-        "desc": "Held-out unseen voice: delegates SQLite vs Redis comparison in background, answers Redis port while it runs, then reports result.",
-        "wav_path": "/mnt/data/halo_audio_v12_v2/wavs/orpheus/v12v2_del_eval_eval_del_ok.wav",
-        "system_prompt": DEFAULT_SYSTEM_PROMPT,
-        "tool_declarations": _DEMO_DELEGATE_TOOLS,
-        "bg": [],
-    },
-    "parallel_boston": {
-        "id": "parallel_boston",
-        "label": "Parallel Tools: Weather + Library Hours (13s)",
-        "desc": "Held-out unseen voice: calls get_weather + check_hours in parallel, waits for tool responses, and synthesizes one reply.",
-        "wav_path": "/mnt/data/halo_audio_v12_v2/wavs/orpheus/v12v2_mp_eval_eval_par_boston.wav",
-        "system_prompt": DEFAULT_SYSTEM_PROMPT,
-        "tool_declarations": _DEMO_BOSTON_TOOLS,
-        "bg": [],
-    },
-    "honest_no_tool": {
-        "id": "honest_no_tool",
-        "label": "Honest Refusal (No Tools Connected, 16s)",
-        "desc": "Held-out Seattle flat request with NO tools declared: refuses honestly instead of hallucinating disconnected tools.",
-        "wav_path": "/mnt/data/halo_audio_v12_v2/wavs/orpheus/v12v2_ht_eval_eval_seattle_flat.wav",
-        "system_prompt": DEFAULT_SYSTEM_PROMPT,
-        "tool_declarations": [],
         "bg": [],
     },
     "bt8k_hear_me": {
@@ -82,7 +75,6 @@ PRESET_EXAMPLES: dict[str, dict[str, Any]] = {
         "desc": "Held-out 8 kHz Bluetooth HFP audio with EMPTY system prompt ('Hey, do you hear me? Capital of Norway?').",
         "wav_path": "/mnt/data/halo_audio_v12_v2/wavs/orpheus/v12_eval_bt_hear_oslo.wav",
         "system_prompt": "",
-        "tool_declarations": [],
         "bg": [],
     },
     "room_noise_30s": {
@@ -91,10 +83,78 @@ PRESET_EXAMPLES: dict[str, dict[str, Any]] = {
         "desc": "150 ticks (30.0s) of unseen ambient room noise: expects 0 false triggers.",
         "wav_path": "/mnt/data/halo_audio_v5/wavs/open_mic/om_room_noise_30s_05.wav",
         "system_prompt": "",
-        "tool_declarations": [],
         "bg": [],
     },
 }
+
+
+def _demo_secrets() -> modal.Secret:
+    """Forward HF + optional big-model delegate API keys at deploy time (never written to git/image)."""
+    creds = _load_hf_secret()
+    env_path = Path(REPO_ROOT) / ".env"
+    if modal.is_local() and env_path.exists():
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            name, sep, val = line.partition("=")
+            key = name.strip()
+            if sep and key in ("HF_TOKEN", "OPENROUTER_API_KEY", "OPENAI_API_KEY") and val.strip():
+                creds[key] = val.strip().strip('"').strip("'")
+    for key in ("HF_TOKEN", "OPENROUTER_API_KEY", "OPENAI_API_KEY"):
+        if modal.is_local() and os.getenv(key):
+            creds[key] = os.environ[key]
+    return modal.Secret.from_dict(creds)
+
+
+def _run_delegate_llm_sync(query: str, history: list[tuple[str, str]]) -> str:
+    """Call a real external LLM asynchronously behind call:delegate{query} without blocking the 200 ms loop."""
+    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if openrouter_key:
+        url = "https://openrouter.ai/api/v1/chat/completions"
+        api_key = openrouter_key
+        model_name = os.getenv("HALO_DELEGATE_MODEL", "openai/gpt-4.1-mini")
+    elif openai_key:
+        url = "https://api.openai.com/v1/chat/completions"
+        api_key = openai_key
+        model_name = os.getenv("HALO_DELEGATE_MODEL", "gpt-4.1-mini")
+    else:
+        return f"Background worker ready (no external LLM key configured) for query: {query}"
+
+    messages: list[dict[str, str]] = [
+        {
+            "role": "system",
+            "content": (
+                "You are the asynchronous background worker behind a real-time voice interaction model. "
+                "Answer the delegated request concisely in 1-2 short plain sentences with concrete facts or options. "
+                "Do not use markdown, bullet lists, or emojis. "
+                "If the request asks to cancel a prior task, acknowledge the cancellation briefly."
+            ),
+        }
+    ]
+    for prev_q, prev_a in history[-3:]:
+        messages.append({"role": "user", "content": prev_q})
+        messages.append({"role": "assistant", "content": prev_a})
+    messages.append({"role": "user", "content": query})
+
+    body = json.dumps({"model": model_name, "messages": messages, "max_tokens": 140, "temperature": 0.2}).encode(
+        "utf-8"
+    )
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "halo-interaction-demo/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=18) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        text = str(payload["choices"][0]["message"]["content"]).strip()
+        return re.sub(r"\s+", " ", text).replace("<", "").replace(">", "")[:420]
+    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, ValueError) as exc:
+        return f"Background worker error ({type(exc).__name__}) while handling: {query[:120]}"
 
 demo_image = (
     modal.Image.from_registry("public.ecr.aws/whitecircle/halo:hopper-1.3.0")
@@ -133,7 +193,7 @@ demo_image = (
     )
 )
 app = modal.App("halo-audio-voice-demo")
-hf_secret = _secrets()
+hf_secret = _demo_secrets()
 
 
 def _resolve_adapter_dir(raw_path: str) -> str:
@@ -154,7 +214,7 @@ HTML_PAGE = r"""<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Halo Gemma-4 12B Full-Duplex Voice Stream (v12_v2-sft)</title>
+<title>Halo Gemma-4 12B Full-Duplex Voice Stream (v13-sft)</title>
 <style>
   :root {
     --bg: #0b0e14; --panel: #131823; --border: #232c3d; --text: #e6edf3;
@@ -205,8 +265,8 @@ HTML_PAGE = r"""<!doctype html>
 </head>
 <body>
 <div class="wrap">
-  <h1>Halo Gemma-4 12B Continuous Full-Duplex Audio (v12_v2-sft)</h1>
-  <div class="sub">200 ms raw-audio ticks, pure native Halo SFT (no GRPO, no DPO) on verified real-human + Orpheus-3B duplex audio: free-form system prompts, mid-thought pause patience, honest tool gating, parallel/chained native tool calls, and open-mic restraint. Persistent 120s KV-cache on H100.</div>
+  <h1>Halo Gemma-4 12B Continuous Full-Duplex Audio (v13-sft)</h1>
+  <div class="sub">200 ms raw-audio ticks, strictly 3 native actions (wait / say / call:delegate{query}), pure native Halo SFT wired to a real asynchronous background LLM. Persistent 120s KV-cache on H100.</div>
 
   <div class="card">
     <div class="row">
@@ -272,9 +332,9 @@ HTML_PAGE = r"""<!doctype html>
     <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Live microphone checks</div>
     <ul class="tips">
       <li><b>Open-mic silence:</b> Click Start Listening and stay completely silent for 30+ seconds. Expect 100% <code>·</code> (wait) ticks.</li>
-      <li><b>Direct QA:</b> Ask a natural question at normal room volume. Model holds silence while you talk, answers once after you finish, then stays silent.</li>
-      <li><b>Live translation:</b> Switch Mode to <i>Live Translate (EN -&gt; ES / RU / FR)</i> and speak naturally in English.</li>
-      <li><b>Delegate + tool weaving:</b> Ask it to look something up in the background, then inject a live <code>&lt;|tool_response&gt;</code> above.</li>
+      <li><b>Direct QA &amp; mid-thought pauses:</b> Ask a question naturally (even with a 1-2s pause mid-sentence). Model waits until you finish, answers once, then stays silent.</li>
+      <li><b>Live async delegation:</b> Ask it to search, compare, plan, or look something up — it fires <code>call:delegate{query}</code> to a real background LLM while staying live, then weaves the answer in when ready.</li>
+      <li><b>Any custom instruction:</b> Edit the free-form System Prompt (e.g., translate to German, interview copilot, pirate, 5 words max) and click Start / Reset.</li>
     </ul>
   </div>
 </div>
@@ -745,7 +805,7 @@ refreshMicList(false);
 
 @app.cls(
     image=demo_image,
-    gpu=["H100", "A100-80GB", "L40S", "A100-40GB"],
+    gpu=["H100", "H200", "A100-80GB", "L40S", "A100-40GB"],
     memory=65536,
     volumes={"/mnt/hf": hf_volume, "/mnt/data": data_volume},
     secrets=[hf_secret],
@@ -765,6 +825,7 @@ class VoiceStreamServer:
         from halo.data.audio_stream import (
             AUDIO_TOKEN_ID,
             AUDIO_TOKENS_PER_TICK,
+            SINGLE_TOOL_DECLARATIONS,
             build_stream_prefix_ids,
             resolve_dpo_decision_ids,
         )
@@ -791,6 +852,7 @@ class VoiceStreamServer:
         raw_eos = self.model.generation_config.eos_token_id or tok.eos_token_id
         self.eos_ids = set(raw_eos) if isinstance(raw_eos, (list, tuple, set)) else {int(raw_eos)}
         self._prefix_cache: dict[tuple[str, tuple[str, ...] | None], list[int]] = {}
+        self.default_tool_declarations = list(SINGLE_TOOL_DECLARATIONS)
         self.build_stream_prefix_ids = build_stream_prefix_ids
         self.audio_token_id = AUDIO_TOKEN_ID
         self.audio_tokens_per_tick = AUDIO_TOKENS_PER_TICK
@@ -824,12 +886,13 @@ class VoiceStreamServer:
         self, *, preset_id: str | None = None, system_prompt: str | None = None
     ) -> dict[str, Any]:
         sys_prompt = DEFAULT_SYSTEM_PROMPT if system_prompt is None else system_prompt
-        tool_decls: list[str] = []
+        tool_decls = list(self.default_tool_declarations)
         if preset_id and preset_id in PRESET_EXAMPLES:
             ex = PRESET_EXAMPLES[preset_id]
             if system_prompt is None:
                 sys_prompt = str(ex.get("system_prompt", DEFAULT_SYSTEM_PROMPT))
-            tool_decls = list(ex.get("tool_declarations") or [])
+            if "tool_declarations" in ex:
+                tool_decls = list(ex["tool_declarations"])
         prefix_ids = self._get_prefix_ids(sys_prompt, tool_decls)
         return {
             "system_prompt": sys_prompt,
@@ -838,6 +901,8 @@ class VoiceStreamServer:
             "past_kv": None,
             "pending_tokens": list(prefix_ids),
             "pending_bg": [],
+            "delegate_history": [],
+            "session_gen": time.monotonic_ns(),
             "tick_count": 0,
         }
 
@@ -868,8 +933,10 @@ class VoiceStreamServer:
         state["pending_tokens"] = []
 
         if state["pending_bg"]:
-            bg_text = "\n" + "\n".join(state["pending_bg"]) + "\n"
-            state["pending_bg"] = []
+            n_bg = len(state["pending_bg"])
+            bg_batch = state["pending_bg"][:n_bg]
+            del state["pending_bg"][:n_bg]
+            bg_text = "\n" + "\n".join(bg_batch) + "\n"
             step_ids.extend(tok.encode(bg_text, add_special_tokens=False))
 
         kwargs: dict[str, Any] = {
@@ -933,6 +1000,9 @@ class VoiceStreamServer:
                 cur_tok = int(step_out.logits[0, -1].argmax().item())
                 if cur_tok == self.nl_id or cur_tok in self.eos_ids:
                     stop_tok = cur_tok
+                    break
+                if cur_tok == self.wait_id:
+                    stop_tok = self.nl_id
                     break
                 if "\n" in tok.decode([cur_tok], skip_special_tokens=False):
                     gen_ids.append(cur_tok)
@@ -1020,9 +1090,9 @@ class VoiceStreamServer:
         from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
         from fastapi.responses import FileResponse, HTMLResponse
 
-        from competition.audio_sft.stream_compiler import native_tool_response
+        from competition.audio_sft.gemma_tool_parser import format_gemma_tool_response
 
-        api = FastAPI(title="Halo Gemma-4 12B Voice Stream Demo (v12_v2-sft)")
+        api = FastAPI(title="Halo Gemma-4 12B Voice Stream Demo (v13-sft)")
 
         @api.get("/")
         async def index() -> HTMLResponse:
@@ -1080,6 +1150,10 @@ class VoiceStreamServer:
                 "wait_token": WAIT_TOKEN,
                 "say_token": SAY_TOKEN,
                 "tick_ms": 200,
+                "delegate_enabled": True,
+                "delegate_llm_configured": bool(
+                    os.getenv("OPENROUTER_API_KEY", "").strip() or os.getenv("OPENAI_API_KEY", "").strip()
+                ),
                 "n_presets": len(PRESET_EXAMPLES),
             }
 
@@ -1087,6 +1161,37 @@ class VoiceStreamServer:
         async def ws_endpoint(ws: WebSocket) -> None:
             await ws.accept()
             state = self._new_state()
+            ws_send_lock = asyncio.Lock()
+            bg_tasks: set[asyncio.Task[Any]] = set()
+            ws_alive = True
+
+            async def _safe_send(payload_dict: dict[str, Any]) -> None:
+                if not ws_alive:
+                    return
+                async with ws_send_lock:
+                    if ws_alive:
+                        with contextlib.suppress(Exception):
+                            await ws.send_json(payload_dict)
+
+            def _spawn_delegate(query: str, target_state: dict[str, Any]) -> None:
+                gen = target_state["session_gen"]
+                hist_snapshot = list(target_state["delegate_history"])
+
+                async def _worker() -> None:
+                    answer = await asyncio.to_thread(_run_delegate_llm_sync, query, hist_snapshot)
+                    if not ws_alive or state.get("session_gen") != gen:
+                        return
+                    async with self.gpu_lock:
+                        if not ws_alive or state.get("session_gen") != gen:
+                            return
+                        target_state["delegate_history"].append((query, answer))
+                        target_state["pending_bg"].append(format_gemma_tool_response("delegate", {"result": answer}))
+                    await _safe_send({"type": "tool_queued", "request_id": "delegate", "result": answer})
+
+                task = asyncio.create_task(_worker())
+                bg_tasks.add(task)
+                task.add_done_callback(bg_tasks.discard)
+
             try:
                 while True:
                     msg = await ws.receive()
@@ -1097,7 +1202,7 @@ class VoiceStreamServer:
                         ptype = payload.get("type")
                         if ptype == "reset":
                             state = self._new_state(system_prompt=state.get("system_prompt"))
-                            await ws.send_json({"type": "reset_ok"})
+                            await _safe_send({"type": "reset_ok"})
                         elif ptype == "configure":
                             preset_id = payload.get("preset_id")
                             custom_sp = payload.get("system_prompt")
@@ -1108,19 +1213,19 @@ class VoiceStreamServer:
                                 preset_id=preset_id,
                                 system_prompt=str(custom_sp) if custom_sp is not None else None,
                             )
-                            await ws.send_json({"type": "configured", "system_prompt": state["system_prompt"]})
+                            await _safe_send({"type": "configured", "system_prompt": state["system_prompt"]})
                         elif ptype == "inject_raw_tool_response":
                             raw_resp = str(payload.get("raw_response", "")).strip()
                             disp = str(payload.get("display", raw_resp)).strip()
                             if raw_resp:
                                 state["pending_bg"].append(raw_resp)
-                                await ws.send_json({"type": "tool_queued", "request_id": "native", "result": disp})
+                                await _safe_send({"type": "tool_queued", "request_id": "native", "result": disp})
                         elif ptype == "inject_tool_response":
-                            req_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("request_id", "r1"))) or "r1"
+                            req_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("request_id", "delegate"))) or "delegate"
                             res_text = str(payload.get("result", "")).replace("<", "").replace("\n", " ").strip()
                             if res_text:
-                                state["pending_bg"].append(native_tool_response(req_id, res_text))
-                                await ws.send_json({"type": "tool_queued", "request_id": req_id, "result": res_text})
+                                state["pending_bg"].append(format_gemma_tool_response("delegate", {"result": res_text}))
+                                await _safe_send({"type": "tool_queued", "request_id": req_id, "result": res_text})
                         continue
                     raw_bytes = msg.get("bytes")
                     if not raw_bytes:
@@ -1132,8 +1237,16 @@ class VoiceStreamServer:
                         pcm = pcm[:3200]
                     async with self.gpu_lock:
                         resp = await asyncio.to_thread(self._step_tick_sync, state, pcm)
-                    await ws.send_json(resp)
+                    await _safe_send(resp)
+                    if resp.get("kind") == "tool" and resp.get("tool_name") == "delegate":
+                        q = str((resp.get("tool_args") or {}).get("query", "")).strip()
+                        if q:
+                            _spawn_delegate(q, state)
             except WebSocketDisconnect:
                 pass
+            finally:
+                ws_alive = False
+                for task in list(bg_tasks):
+                    task.cancel()
 
         return api

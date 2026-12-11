@@ -247,6 +247,24 @@ def _event_matches(
         exp_name = str(spec["tool_name"])
         if pred_info.get("tool_name") != exp_name:
             return False, f"tool_name_mismatch(got={pred_info.get('tool_name')},want={exp_name})"
+        arg_groups = spec.get("arg_must_match_groups")
+        if arg_groups:
+            pred_args = pred_info.get("tool_args", {})
+            if set(pred_args.keys()) != set(arg_groups.keys()):
+                return False, f"arg_keys_mismatch(got={sorted(pred_args)},want={sorted(arg_groups)})"
+            arg_forbid = spec.get("arg_forbid_substrings") or {}
+            for k, groups in arg_groups.items():
+                val = pred_args.get(k)
+                if not isinstance(val, str) or not val.strip():
+                    return False, f"empty_or_non_string_arg:{k}"
+                low_v = _norm_text(val)
+                for bad in arg_forbid.get(k, ()):
+                    if _norm_text(str(bad)) in low_v:
+                        return False, f"forbidden_arg_substring:{k}:{bad}"
+                for grp in groups:
+                    if grp and not any(re.search(str(pat), val, flags=re.I) for pat in grp):
+                        return False, f"missing_arg_semantic_group:{k}:{grp}"
+            return True, ""
         return _args_match(
             spec.get("expected_args", {}),
             pred_info.get("tool_args", {}),
