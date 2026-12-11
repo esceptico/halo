@@ -27,10 +27,10 @@ from competition.audio_sft.stream_compiler import GEMMA4_REVISION
 
 WAIT_TOKEN = "<unused0>"
 SAY_TOKEN = "<unused1>"
-MODEL_TAG = "v13_sft_ep2"
+MODEL_TAG = "v14_sft_ep2"
 V10B_ADAPTERS = [
-    "/mnt/data/halo_audio_v13/checkpoints/gemma4-12b-audio-v13-warmup",
-    "/mnt/data/halo_audio_v13/checkpoints/gemma4-12b-audio-v13-sft",
+    "/mnt/data/halo_audio_v14/checkpoints/gemma4-12b-audio-v14-warmup",
+    "/mnt/data/halo_audio_v14/checkpoints/gemma4-12b-audio-v14-sft",
 ]
 
 DEFAULT_SYSTEM_PROMPT = "You are a helpful, natural real-time voice assistant."
@@ -214,7 +214,7 @@ HTML_PAGE = r"""<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Halo Gemma-4 12B Full-Duplex Voice Stream (v13-sft)</title>
+<title>Halo Gemma-4 12B Full-Duplex Voice Stream (v14-sft)</title>
 <style>
   :root {
     --bg: #0b0e14; --panel: #131823; --border: #232c3d; --text: #e6edf3;
@@ -265,7 +265,7 @@ HTML_PAGE = r"""<!doctype html>
 </head>
 <body>
 <div class="wrap">
-  <h1>Halo Gemma-4 12B Continuous Full-Duplex Audio (v13-sft)</h1>
+  <h1>Halo Gemma-4 12B Continuous Full-Duplex Audio (v14-sft)</h1>
   <div class="sub">200 ms raw-audio ticks, strictly 3 native actions (wait / say / call:delegate{query}), pure native Halo SFT wired to a real asynchronous background LLM. Persistent 120s KV-cache on H100.</div>
 
   <div class="card">
@@ -1092,7 +1092,7 @@ class VoiceStreamServer:
 
         from competition.audio_sft.gemma_tool_parser import format_gemma_tool_response
 
-        api = FastAPI(title="Halo Gemma-4 12B Voice Stream Demo (v13-sft)")
+        api = FastAPI(title="Halo Gemma-4 12B Voice Stream Demo (v14-sft)")
 
         @api.get("/")
         async def index() -> HTMLResponse:

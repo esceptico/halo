@@ -38,6 +38,8 @@ V12_V2_WARMUP_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v12-v2-warmu
 V12_V2_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v12-v2-sft.yaml"
 V13_WARMUP_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v13-warmup.yaml"
 V13_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v13-sft.yaml"
+V14_WARMUP_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v14-warmup.yaml"
+V14_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v14-sft.yaml"
 PLAIN_ANCHORS_PATH = "/mnt/data/halo_audio_v4/plain_general_anchors.jsonl"
 
 app = modal.App("halo-audio-native")
@@ -1000,6 +1002,50 @@ def train_v13_sft(
     return {"status": "ok", "warmup_dir": warmup_dir, "output_dir": output_dir, "wall_s": round(time.time() - t0, 1)}
 
 
+@app.function(
+    image=halo_image,
+    gpu=["H100", "H200"],
+    memory=65536,
+    volumes={"/mnt/hf": hf_volume, "/mnt/data": data_volume},
+    secrets=[hf_secret],
+    timeout=14400,
+)
+def train_v14_sft(
+    warmup_dir: str = "/mnt/data/halo_audio_v14/checkpoints/gemma4-12b-audio-v14-warmup",
+    output_dir: str = "/mnt/data/halo_audio_v14/checkpoints/gemma4-12b-audio-v14-sft",
+    max_steps: int = -1,
+    skip_warmup: bool = False,
+) -> dict[str, Any]:
+    """Run v14 Stage 0 warmup + Stage 1 pure native Halo SFT (rebalanced short turns + casual delegate)."""
+    t0 = time.time()
+    Path("/tmp/hf_datasets").mkdir(parents=True, exist_ok=True)
+    Path("/tmp/halo_tmp").mkdir(parents=True, exist_ok=True)
+    if not skip_warmup:
+        _run_cmd(
+            [
+                "python",
+                "scripts/training/sft.py",
+                V14_WARMUP_CONFIG,
+                f"--output_dir={warmup_dir}",
+                "--overwrite_output_dir=true",
+            ]
+        )
+        data_volume.commit()
+    cmd = [
+        "python",
+        "scripts/training/sft.py",
+        V14_SFT_CONFIG,
+        f"--audio_stream_base_adapter_path={warmup_dir}",
+        f"--output_dir={output_dir}",
+        "--overwrite_output_dir=true",
+    ]
+    if max_steps > 0:
+        cmd.append(f"--max_steps={max_steps}")
+    _run_cmd(cmd)
+    data_volume.commit()
+    return {"status": "ok", "warmup_dir": warmup_dir, "output_dir": output_dir, "wall_s": round(time.time() - t0, 1)}
+
+
 @app.local_entrypoint()
 def main(
     action: str = "verify",
@@ -1070,6 +1116,11 @@ def main(
         if output_dir:
             kw_13["output_dir"] = output_dir
         print(train_v13_sft.remote(**kw_13), flush=True)
+    elif action == "v14_sft":
+        kw_14: dict[str, Any] = {"max_steps": max_steps}
+        if output_dir:
+            kw_14["output_dir"] = output_dir
+        print(train_v14_sft.remote(**kw_14), flush=True)
     elif action == "sft":
         kwargs: dict[str, Any] = {
             "max_steps": max_steps,
