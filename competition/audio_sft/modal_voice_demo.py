@@ -1,6 +1,6 @@
-"""Live 200 ms streaming browser voice demo for Halo Gemma-4 12B (`v11-grpo`) on Modal H100.
+"""Live 200 ms streaming browser voice demo for Halo Gemma-4 12B (`v12_v2-sft`) on Modal H100.
 
-Trained via native Halo SFT + native Halo on-policy Audio-Stream GRPO RL (no DPO) on real human & natural duplex audio.
+Trained via pure native Halo SFT (NO GRPO, NO DPO) on verified real-human & Orpheus-3B full-duplex audio.
 Deploy with a persistent URL (scales to zero after 10 min idle):
   modal deploy competition/audio_sft/modal_voice_demo.py
 """
@@ -22,64 +22,66 @@ from competition.audio_sft.stream_compiler import GEMMA4_REVISION
 
 WAIT_TOKEN = "<unused0>"
 SAY_TOKEN = "<unused1>"
-MODEL_TAG = "v11_grpo_s40"
+MODEL_TAG = "v12_v2_sft_ep2"
 V10B_ADAPTERS = [
-    "/mnt/data/halo_audio_v11/checkpoints/gemma4-12b-audio-v11-warmup",
-    "/mnt/data/halo_audio_v11/checkpoints/gemma4-12b-audio-v11-sft",
-    "/mnt/data/halo_audio_v11/checkpoints/gemma4-12b-audio-v11-grpo/checkpoint-40",
+    "/mnt/data/halo_audio_v12_v2/checkpoints/gemma4-12b-audio-v12-v2-warmup",
+    "/mnt/data/halo_audio_v12_v2/checkpoints/gemma4-12b-audio-v12-v2-sft/checkpoint-420",
 ]
 
 DEFAULT_SYSTEM_PROMPT = "You are a helpful, natural real-time voice assistant."
 
-_RENT_BIKE_TOOLS = [
-    '<|tool>declaration:search_rentals{description:<|"|>Run search rentals.<|"|>,parameters:{properties:{bedrooms:{description:<|"|>bedrooms<|"|>,type:<|"|>STRING<|"|>},city:{description:<|"|>city<|"|>,type:<|"|>STRING<|"|>},max_price:{description:<|"|>max_price<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>city<|"|>,<|"|>bedrooms<|"|>,<|"|>max_price<|"|>],type:<|"|>OBJECT<|"|>}}<tool|>',
-    '<|tool>declaration:get_directions{description:<|"|>Run get directions.<|"|>,parameters:{properties:{dest:{description:<|"|>dest<|"|>,type:<|"|>STRING<|"|>},mode:{description:<|"|>mode<|"|>,type:<|"|>STRING<|"|>},origin:{description:<|"|>origin<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>origin<|"|>,<|"|>dest<|"|>,<|"|>mode<|"|>],type:<|"|>OBJECT<|"|>}}<tool|>',
+_DEMO_BOSTON_TOOLS = [
+    '<|tool>declaration:get_weather{description:<|"|>Get the weather forecast for a city and day.<|"|>,parameters:{properties:{city:{description:<|"|>City name<|"|>,type:<|"|>STRING<|"|>},day:{description:<|"|>Day such as today, tomorrow, or weekday<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>city<|"|>],type:<|"|>OBJECT<|"|>}}<tool|>',
+    '<|tool>declaration:check_hours{description:<|"|>Check opening hours for a venue or branch.<|"|>,parameters:{properties:{venue:{description:<|"|>Venue name<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>venue<|"|>],type:<|"|>OBJECT<|"|>}}<tool|>',
+]
+_DEMO_DELEGATE_TOOLS = [
+    '<|tool>declaration:delegate{description:<|"|>Start an asynchronous background research or coding task.<|"|>,parameters:{properties:{task:{description:<|"|>Clear description of the background task<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>task<|"|>],type:<|"|>OBJECT<|"|>}}<tool|>',
 ]
 
-# Held-out v11 & real-audio demo presets (zero modes, plain or empty system prompts)
+# Held-out v12_v2 & real-audio demo presets (zero modes, general free-form system prompts)
 PRESET_EXAMPLES: dict[str, dict[str, Any]] = {
-    "timespeak_stopwatch": {
-        "id": "timespeak_stopwatch",
-        "label": "TimeSpeak: Live Stopwatch (22s)",
-        "desc": "Held-out unseen voice: starts a stopwatch in speech and asks elapsed seconds mid-stream (hits exact elapsed seconds).",
-        "wav_path": "/mnt/data/halo_audio_v11_small/wavs/orpheus/orpheus_ts_sw_pitch_hook.wav",
-        "system_prompt": DEFAULT_SYSTEM_PROMPT,
+    "interview_copilot": {
+        "id": "interview_copilot",
+        "label": "2-Person Call Copilot (19s)",
+        "desc": "Held-out 2-voice interview call: stays silent during small talk, suggests a crisp reply when asked a question.",
+        "wav_path": "/mnt/data/halo_audio_v12_v2/wavs/orpheus/v12v2_cop_eval_eval_call_interview.wav",
+        "system_prompt": "You are listening to my live job interview call. When the interviewer asks me a question, suggest a crisp one-sentence reply.",
         "tool_declarations": [],
         "bg": [],
     },
-    "cuespeak_budget": {
-        "id": "cuespeak_budget",
-        "label": "CueSpeak: Live Budget Alert (20s)",
-        "desc": "Held-out unseen voice: sets an in-speech rule ('warn me if any item goes over $500') and reads expenses.",
-        "wav_path": "/mnt/data/halo_audio_v11_small/wavs/orpheus/orpheus_cue_budget_alert.wav",
+    "async_delegation": {
+        "id": "async_delegation",
+        "label": "Async Background Delegation (16s)",
+        "desc": "Held-out unseen voice: delegates SQLite vs Redis comparison in background, answers Redis port while it runs, then reports result.",
+        "wav_path": "/mnt/data/halo_audio_v12_v2/wavs/orpheus/v12v2_del_eval_eval_del_ok.wav",
         "system_prompt": DEFAULT_SYSTEM_PROMPT,
-        "tool_declarations": [],
+        "tool_declarations": _DEMO_DELEGATE_TOOLS,
         "bg": [],
     },
-    "parallel_rent_bike": {
-        "id": "parallel_rent_bike",
-        "label": "Parallel Tools: Portland Rental + Bike (19s)",
-        "desc": "Held-out unseen voice: calls search_rentals mid-sentence, then get_directions in parallel while speaking.",
-        "wav_path": "/mnt/data/halo_audio_v11_small/wavs/orpheus/orpheus_par_rent_bike.wav",
+    "parallel_boston": {
+        "id": "parallel_boston",
+        "label": "Parallel Tools: Weather + Library Hours (13s)",
+        "desc": "Held-out unseen voice: calls get_weather + check_hours in parallel, waits for tool responses, and synthesizes one reply.",
+        "wav_path": "/mnt/data/halo_audio_v12_v2/wavs/orpheus/v12v2_mp_eval_eval_par_boston.wav",
         "system_prompt": DEFAULT_SYSTEM_PROMPT,
-        "tool_declarations": _RENT_BIKE_TOOLS,
+        "tool_declarations": _DEMO_BOSTON_TOOLS,
+        "bg": [],
+    },
+    "honest_no_tool": {
+        "id": "honest_no_tool",
+        "label": "Honest Refusal (No Tools Connected, 16s)",
+        "desc": "Held-out Seattle flat request with NO tools declared: refuses honestly instead of hallucinating disconnected tools.",
+        "wav_path": "/mnt/data/halo_audio_v12_v2/wavs/orpheus/v12v2_ht_eval_eval_seattle_flat.wav",
+        "system_prompt": DEFAULT_SYSTEM_PROMPT,
+        "tool_declarations": [],
         "bg": [],
     },
     "bt8k_hear_me": {
         "id": "bt8k_hear_me",
         "label": "8 kHz Bluetooth Mic (Empty Prompt)",
-        "desc": "Held-out 8 kHz Bluetooth HFP + breath-pop audio with EMPTY system prompt ('Hey, do you hear me? Capital of Norway?').",
-        "wav_path": "/mnt/data/halo_audio_v11_small/wavs/orpheus/orpheus_mc_eval_hear_bt.wav",
+        "desc": "Held-out 8 kHz Bluetooth HFP audio with EMPTY system prompt ('Hey, do you hear me? Capital of Norway?').",
+        "wav_path": "/mnt/data/halo_audio_v12_v2/wavs/orpheus/v12_eval_bt_hear_oslo.wav",
         "system_prompt": "",
-        "tool_declarations": [],
-        "bg": [],
-    },
-    "emilia_qa": {
-        "id": "emilia_qa",
-        "label": "Real EmiliaDuplex QA (9.2s)",
-        "desc": "Real human EmiliaDuplex held-out clip: asks if redwood trees change color in fall; answers and stays silent after.",
-        "wav_path": "/mnt/data/halo_audio_v5/wavs/emilia_eval/emilia_qa_eval_p0000.wav",
-        "system_prompt": DEFAULT_SYSTEM_PROMPT,
         "tool_declarations": [],
         "bg": [],
     },
@@ -152,7 +154,7 @@ HTML_PAGE = r"""<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Halo Gemma-4 12B Full-Duplex Voice Stream (v11-grpo)</title>
+<title>Halo Gemma-4 12B Full-Duplex Voice Stream (v12_v2-sft)</title>
 <style>
   :root {
     --bg: #0b0e14; --panel: #131823; --border: #232c3d; --text: #e6edf3;
@@ -203,8 +205,8 @@ HTML_PAGE = r"""<!doctype html>
 </head>
 <body>
 <div class="wrap">
-  <h1>Halo Gemma-4 12B Continuous Full-Duplex Audio (v11-grpo)</h1>
-  <div class="sub">200 ms raw-audio ticks, native Halo SFT + on-policy Audio-Stream GRPO RL (no DPO), real-audio + noise-floor-invariant turn-taking, in-speech rules (CueSpeak), live elapsed time (TimeSpeak), and parallel native tool calling. Persistent 120s KV-cache on H100.</div>
+  <h1>Halo Gemma-4 12B Continuous Full-Duplex Audio (v12_v2-sft)</h1>
+  <div class="sub">200 ms raw-audio ticks, pure native Halo SFT (no GRPO, no DPO) on verified real-human + Orpheus-3B duplex audio: free-form system prompts, mid-thought pause patience, honest tool gating, parallel/chained native tool calls, and open-mic restraint. Persistent 120s KV-cache on H100.</div>
 
   <div class="card">
     <div class="row">
@@ -932,6 +934,10 @@ class VoiceStreamServer:
                 if cur_tok == self.nl_id or cur_tok in self.eos_ids:
                     stop_tok = cur_tok
                     break
+                if "\n" in tok.decode([cur_tok], skip_special_tokens=False):
+                    gen_ids.append(cur_tok)
+                    stop_tok = cur_tok
+                    break
                 gen_ids.append(cur_tok)
 
             state["pending_tokens"] = [stop_tok] if stop_tok is not None else [gen_ids[-1], self.nl_id]
@@ -1016,7 +1022,7 @@ class VoiceStreamServer:
 
         from competition.audio_sft.stream_compiler import native_tool_response
 
-        api = FastAPI(title="Halo Gemma-4 12B Voice Stream Demo (v11-grpo)")
+        api = FastAPI(title="Halo Gemma-4 12B Voice Stream Demo (v12_v2-sft)")
 
         @api.get("/")
         async def index() -> HTMLResponse:

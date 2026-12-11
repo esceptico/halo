@@ -298,6 +298,10 @@ def _rollout_full_trace(
                 if cur_tok == nl_id or cur_tok in eos_ids:
                     stop_tok = cur_tok
                     break
+                if "\n" in tok.decode([cur_tok], skip_special_tokens=False):
+                    gen_ids.append(cur_tok)
+                    stop_tok = cur_tok
+                    break
                 gen_ids.append(cur_tok)
             pending_tokens = [stop_tok] if stop_tok is not None else [gen_ids[-1], nl_id]
 
