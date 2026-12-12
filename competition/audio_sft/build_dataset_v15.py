@@ -1,4 +1,4 @@
-"""Derive v15 from the reviewed v14 training manifest and PCM. Never open an evaluation manifest."""
+"""Build v15 from the reviewed v14 recordings and paired follow-ups. Read training data only."""
 
 import argparse
 import hashlib
@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from competition.audio_sft.followups import SCRIPTS, build_followups, scenarios
 from competition.audio_sft.gemma_tool_parser import (
     RESPONSE_CLOSE,
     RESPONSE_OPEN,
@@ -36,11 +37,12 @@ from competition.audio_sft.voice_session import (
 
 DATA = Path("/mnt/data")
 V14 = DATA / "halo_audio_v14"
-V15 = DATA / "halo_audio_v15_r2"
+V15 = DATA / "halo_audio_v15_r3"
+FOLLOWUPS = DATA / "halo_audio_v15_followups"
 TRAIN_SHA = "ec97c6568a08db66b42f6569ca59d85e756515eab8693d42057908888830dc58"
 ANCHOR_SHA = "fcf708d8308030d9e4825cb6b66f0ecab388efce1c33eb82f1558fdd3186e4a7"
 PCM_INDEX_SHA = "b465c38557bc5f416f35684ae688711bfc321b0b6e666a2cbf671263afb8b06d"
-V15_SHA = "c3aa0cfdd323f7f9212ab467324d35ed14dece27927d6e3abf23ad0cb5232cea"
+V15_SHA = "31bdd311f2ec667c2949d4870a738b6306ef74a3e0f06038aa8414fa2522f43f"
 TICKS_PER_SECOND = SAMPLE_RATE // SAMPLES_PER_TICK
 Record = dict[str, Any]
 Detector = Callable[[bytes], bool]
@@ -389,6 +391,8 @@ def _anchors(source: bytes) -> bytes:
 def verify_v15(root: Path = V15) -> dict[str, Any]:
     """Bind labels, pending-job timing and every referenced recording to the reviewed release."""
     report = json.loads((root / "review.json").read_bytes())
+    if report.get("followup_scripts") != _digest(SCRIPTS.read_bytes()):
+        raise ValueError("The reviewed follow-up scripts do not match this release")
     if report["source"] != TRAIN_SHA or report["files"] != _files(root):
         raise ValueError("Incomplete or modified v15 training set")
     train = (root / "train_sft.jsonl").read_bytes()
@@ -422,6 +426,9 @@ def build_v15(destination: Path = V15, *, new_detector: Callable[[], Detector]) 
     if _digest(source) != TRAIN_SHA or _digest(anchors) != ANCHOR_SHA:
         raise ValueError("Training manifest or anchors changed since the v14 audio review")
     anchors = _anchors(anchors)
+    cases = list(scenarios())
+    if not FOLLOWUPS.is_dir():
+        raise FileNotFoundError(f"Missing reviewed speech in {FOLLOWUPS}. See the audio preparation instructions.")
     counts = Counter()
     pcm_hashes = {}
     skipped = {}
@@ -430,6 +437,26 @@ def build_v15(destination: Path = V15, *, new_detector: Callable[[], Detector]) 
     with TemporaryDirectory(dir=destination.parent) as tmp:
         work = Path(tmp)
         with (work / "train_sft.jsonl").open("w", encoding="utf-8") as out:
+
+            def store(row: Record, audio: bytes) -> None:
+                path = Path(row["wav_path"])
+                if path.is_relative_to(V15):
+                    write_wav_pcm16(work / path.relative_to(V15), audio)
+                    counts["derived_wavs"] += 1
+                if row["sub_slice"] in ("cancel_only", "redirect", "pending_wait_only", "continue"):
+                    counts[row["sub_slice"]] += 1
+                if row["bg_injections"]:
+                    counts["answered"] += 1
+                    ready = ready_times[row["clip_id"]] = row.pop("worker_ready_s")
+                    if _tick(row["events"][-1]) > max(_tick({"t": ready}), _tick(row["events"][-2]) + QUIET_TICKS):
+                        counts["held_for_speech"] += 1
+                    if ready - row["events"][0]["t"] > 30:
+                        counts["over_30s"] += 1
+                    if row["sub_slice"] == "with_chat" and ready < row["events"][-2]["t"]:
+                        counts["during_followup"] += 1
+                counts["audio"] += 1
+                out.write(json.dumps(row, ensure_ascii=False) + "\n")
+
             for original in map(json.loads, source.splitlines()):
                 path = original["wav_path"]
                 pcm, rate = read_wav_pcm16(path)
@@ -448,24 +475,16 @@ def build_v15(destination: Path = V15, *, new_detector: Callable[[], Detector]) 
                 if row["slice"] == "delegate_complex":
                     _link_results(row)
                     counts["linked_receipts"] += 1
-                if row["wav_path"] != path:
-                    write_wav_pcm16(work / Path(row["wav_path"]).relative_to(V15), audio)
-                    counts["derived_wavs"] += 1
                 if row["events"] and row["events"][0] != original["events"][0]:
                     counts["changed_handoffs"] += 1
-                if row["sub_slice"] in ("cancel_only", "redirect", "pending_wait_only"):
-                    counts[row["sub_slice"]] += 1
-                if row["bg_injections"]:
-                    counts["answered"] += 1
-                    ready = ready_times[row["clip_id"]] = row.pop("worker_ready_s")
-                    if _tick(row["events"][-1]) > max(_tick({"t": ready}), _tick(row["events"][-2]) + QUIET_TICKS):
-                        counts["held_for_speech"] += 1
-                    if ready - row["events"][0]["t"] > 30:
-                        counts["over_30s"] += 1
-                    if row["sub_slice"] == "with_chat" and ready < row["events"][-2]["t"]:
-                        counts["during_followup"] += 1
-                counts["audio"] += 1
-                out.write(json.dumps(row, ensure_ascii=False) + "\n")
+                store(row, audio)
+            for case in cases:
+                for row, audio in build_followups(case, FOLLOWUPS, V15):
+                    if row["bg_injections"]:
+                        audio = _retime(row, audio, 0, new_detector)
+                    _validate(row)
+                    counts["followups"] += 1
+                    store(row, audio)
         if _digest(json.dumps(pcm_hashes, sort_keys=True).encode()) != PCM_INDEX_SHA or len(skipped) != len(
             QUARANTINE
         ):
@@ -477,6 +496,7 @@ def build_v15(destination: Path = V15, *, new_detector: Callable[[], Detector]) 
         counts["anchors"] = len(anchors.splitlines())
         report = {
             "source": TRAIN_SHA,
+            "followup_scripts": _digest(SCRIPTS.read_bytes()),
             "files": _files(work),
             "counts": counts,
             "quarantine": skipped,
@@ -494,6 +514,6 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--output", type=Path, default=V15, help="Staging directory for the halo_audio_v15_r2 volume tree"
+        "--output", type=Path, default=V15, help="Staging directory for the halo_audio_v15_r3 volume tree"
     )
     print(json.dumps(build_v15(parser.parse_args().output, new_detector=new_detector), sort_keys=True))  # noqa: T201

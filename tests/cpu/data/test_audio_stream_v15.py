@@ -11,9 +11,10 @@ import yaml
 
 from competition.audio_sft import build_dataset_v15 as builder
 from competition.audio_sft.build_dataset_v15 import V15, revise
+from competition.audio_sft.followups import Followup, build_followups, scenarios
 from competition.audio_sft.gemma_tool_parser import format_gemma_tool_call, format_gemma_tool_response
 from competition.audio_sft.stream_compiler import SINGLE_TOOL_DECLARATIONS
-from competition.audio_sft.tick_compiler import SAMPLE_RATE, write_wav_pcm16
+from competition.audio_sft.tick_compiler import SAMPLE_RATE, SAMPLES_PER_TICK, write_wav_pcm16
 from competition.audio_sft.voice_session import CANCEL, decode_action
 
 
@@ -213,11 +214,20 @@ def test_release_checks_inherited_pcm_even_when_manifests_match(tmp_path, monkey
     release.mkdir()
     (release / "train_sft.jsonl").write_bytes(train)
     (release / "plain_general_anchors.jsonl").write_bytes(anchors)
-    report = {"source": builder.TRAIN_SHA, "files": builder._files(release), "counts": {"audio": 1}}
+    report = {
+        "source": builder.TRAIN_SHA,
+        "files": builder._files(release),
+        "counts": {"audio": 1},
+        "followup_scripts": hashlib.sha256(builder.SCRIPTS.read_bytes()).hexdigest(),
+    }
     (release / "review.json").write_text(json.dumps(report), encoding="utf-8")
     recordings = {str(wav): hashlib.sha256(pcm).hexdigest()}
     monkeypatch.setattr(builder, "V15_SHA", builder._release_hash(train, anchors, recordings, report))
     assert builder.verify_v15(release) == {"audio": 1}
+    wrong_script = {**report, "followup_scripts": "0" * 64}
+    (release / "review.json").write_text(json.dumps(wrong_script), encoding="utf-8")
+    with pytest.raises(ValueError, match="follow-up scripts"):
+        builder.verify_v15(release)
     altered = {**report, "worker_ready_s": {"job": 0.2}}
     (release / "review.json").write_text(json.dumps(altered), encoding="utf-8")
     with pytest.raises(ValueError, match="timing"):
@@ -247,6 +257,82 @@ def test_both_stages_use_only_v15_and_stack_the_fresh_adapter():
         configs.append(cfg)
     assert configs[0]["output_dir"] == configs[1]["audio_stream_base_adapter_path"]
     assert configs[0]["output_dir"] != configs[1]["output_dir"]
+
+
+def test_same_spoken_request_can_be_stopped_kept_or_replaced(tmp_path):
+    case = Followup(
+        "train",
+        "af_heart",
+        "Find my ticket.",
+        "Never mind.",
+        "Don't cancel it.",
+        reply="Seat four.",
+        redirect="Forget that, find the timetable.",
+        query="Find the timetable.",
+        result="At nine.",
+    )
+    # The last voiced sample crosses a tick boundary. No command can depend on the missing suffix.
+    phrase = np.full(SAMPLES_PER_TICK + 1, 12000, dtype="<i2")
+    for turn, samples in (("request", phrase), ("cancel", -phrase), ("keep", phrase // 2), ("redirect", phrase * 2)):
+        write_wav_pcm16(tmp_path / case.recording(turn), samples.tobytes())
+    (stop, a), (keep, b), (change, c) = build_followups(case, tmp_path, V15)
+    assert len(a) == len(b) == len(c) == 2 * stop["n_frames"]
+    dispatch = stop["events"][0]
+    assert dispatch == keep["events"][0] == change["events"][0]
+    assert dispatch["action"] == _call("Find my ticket.")
+    first = np.frombuffer(a, dtype="<i2")
+    voice = np.flatnonzero(first < -1000)
+    assert len(voice) == len(phrase)
+    assert voice[0] >= round(SAMPLE_RATE * dispatch["t"])
+    assert a[: 2 * voice[0]] == b[: 2 * voice[0]] == c[: 2 * voice[0]]
+    assert np.all(np.frombuffer(b, dtype="<i2")[voice] > 1000)
+    assert np.all(np.frombuffer(c, dtype="<i2")[voice] > 9000)
+    assert stop["events"][1]["t"] * SAMPLE_RATE > voice[-1]
+    assert stop["events"][1]["action"] == _call("cancel previous request")
+    assert not stop["bg_injections"] and len(stop["events"]) == 2
+    assert keep["events"][1]["action"] == "<say> Seat four."
+    assert keep["bg_injections"] == [_receipt(keep["events"][1]["t"], "Seat four.")]
+    assert change["events"][1]["action"] == _call("cancel previous request; Find the timetable.")
+    assert change["events"][2]["action"] == "<say> At nine."
+    assert change["bg_injections"] == [_receipt(change["events"][2]["t"], "At nine.")]
+
+
+def test_continue_without_a_result_waits_and_conflicting_recordings_fail(tmp_path):
+    case = Followup("bag", "af_bella", "Find my bag.", "Stop.", "Don't stop.")
+    phrase = np.full(SAMPLE_RATE, 10000, dtype="<i2")
+    for turn in ("request", "keep", "cancel"):
+        write_wav_pcm16(tmp_path / case.recording(turn), phrase.tobytes())
+    with pytest.raises(ValueError, match="identical audio"):
+        list(build_followups(case, tmp_path, V15))
+    write_wav_pcm16(tmp_path / case.recording("cancel"), (-phrase).tobytes())
+    _, (keep, _) = build_followups(case, tmp_path, V15)
+    assert [event["action"] for event in keep["events"]] == [_call("Find my bag.")]
+    assert not keep["bg_injections"] and keep["sub_slice"] == "pending_wait_only"
+    write_wav_pcm16(tmp_path / case.recording("keep"), bytes(SAMPLE_RATE * 2))
+    with pytest.raises(ValueError, match="audible"):
+        list(build_followups(case, tmp_path, V15))
+
+
+def test_stop_precedes_publication_even_with_a_full_second_of_trailing_quiet(tmp_path):
+    case = Followup("checkout", "af_heart", "Find the bill.", "Drop it.", "Keep looking.")
+    speech = np.full(SAMPLES_PER_TICK, 10000, dtype="<i2")
+    for turn in ("request", "keep"):
+        write_wav_pcm16(tmp_path / case.recording(turn), speech.tobytes())
+    write_wav_pcm16(tmp_path / case.recording("cancel"), (-speech).tobytes() + bytes(SAMPLE_RATE * 2))
+    (stop, raw), _ = build_followups(case, tmp_path, V15)
+    ticks = np.frombuffer(raw, dtype="<i2").reshape(-1, SAMPLES_PER_TICK)
+    last_spoken = np.flatnonzero(ticks.min(axis=1) < -1000)[-1] + 1
+    assert round(stop["events"][1]["t"] * SAMPLE_RATE) == last_spoken * SAMPLES_PER_TICK + SAMPLE_RATE
+
+
+def test_followups_have_disjoint_requests_and_stop_phrases():
+    cases = list(scenarios())
+    assert len({case.request for case in cases}) == len(cases) == 24
+    stops = {case.cancel.casefold() for case in cases}
+    assert len(stops) == len(cases)
+    assert stops.isdisjoint(case.keep.casefold() for case in cases)
+    assert stops.isdisjoint(case.redirect.casefold() for case in cases)
+    assert len({case.voice for case in cases}) == 8
 
 
 if __name__ == "__main__":

@@ -150,6 +150,10 @@ final_review: false
 #      for example trajectories.tar.gz.
 trajectories: []
 builds_on:
+  - "https://huggingface.co/hexgrad/Kokoro-82M/tree/f3ff3571791e39611d31c381e3a41a3af07b4987"
+  - "https://developers.openai.com/api/docs/models/gpt-6.3-astra"
+  - "https://developers.openai.com/api/docs/models/gpt-transcribe"
+  - "https://huggingface.co/openai/whisper-large-v3-turbo/tree/41f01f3fe87f28c78e2fbf8b568835947dd65ed9"
   - "https://pypi.org/project/silero-vad/6.3/"
   - "https://github.com/FireRedTeam/FireRedVAD/tree/c30ec49e8cc69642b0ee65362eba11b9d11c6e54"
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
