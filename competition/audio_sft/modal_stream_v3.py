@@ -10,7 +10,19 @@ from typing import Any
 
 import modal
 
-REPO_ROOT = "/Users/escept1co/src/halo-private"
+REPO_ROOT = str(Path(__file__).resolve().parents[2])
+_LOCAL_DIRS = (".git", ".audit", ".arden-tmp", ".aws", ".codex", ".venv", ".ruff_cache", ".pytest_cache", "checkpoints")
+SOURCE_EXCLUDES = [
+    *[pattern for folder in _LOCAL_DIRS for pattern in (folder, f"{folder}/**")],
+    "**/.env",
+    "**/.env.*",
+    "**/.DS_Store",
+    "**/__pycache__",
+    "**/__pycache__/**",
+    "**/*.pyc",
+    "**/*.pem",
+    "**/*.key",
+]
 MODEL_ID = "google/gemma-4-12B-it"
 DATA_ROOT = "/mnt/data/halo_audio_v1"
 CHECKPOINT_DIR = f"{DATA_ROOT}/checkpoints/gemma4-12b-audio-sft-v3-stream"
@@ -18,7 +30,7 @@ CHECKPOINT_DIR = f"{DATA_ROOT}/checkpoints/gemma4-12b-audio-sft-v3-stream"
 app = modal.App("halo-audio-stream-v3")
 
 # Stock Halo image — zero changes to pyproject.toml or uv.lock
-halo_image = (
+_base_image = (
     modal.Image.from_registry("public.ecr.aws/whitecircle/halo:hopper-1.3.0")
     .entrypoint([])
     .env(
@@ -32,26 +44,15 @@ halo_image = (
             "TOKENIZERS_PARALLELISM": "false",
         }
     )
-    .add_local_dir(
-        REPO_ROOT,
-        remote_path="/workspace",
-        ignore=[
-            ".git",
-            ".git/**",
-            ".env",
-            ".env.*",
-            ".arden-tmp",
-            ".arden-tmp/**",
-            "checkpoints",
-            "checkpoints/**",
-            "**/__pycache__",
-            "**/*.pyc",
-            ".pytest_cache",
-            ".pytest_cache/**",
-        ],
-    )
 )
+voice_image = _base_image.pip_install("silero-vad==6.3", extra_options="--no-deps")
 
+
+def mount_source(image: modal.Image) -> modal.Image:
+    return image.add_local_dir(REPO_ROOT, remote_path="/workspace", ignore=SOURCE_EXCLUDES)
+
+
+halo_image = mount_source(_base_image)
 hf_volume = modal.Volume.from_name("interaction-gemma-hf")
 data_volume = modal.Volume.from_name("halo-audio-data")
 

@@ -13,7 +13,7 @@ from halo.data.audio_stream import (
     format_gemma_tool_declaration,
     format_gemma_tool_response,
 )
-from halo.data.audio_stream_rewards import parse_stream_action, score_audio_stream_rollout
+from halo.data.audio_stream_rewards import parse_stream_action, parse_stream_actions, score_audio_stream_rollout
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, token_logprobs
 from halo.trainers.grpo.audio_stream_grpo import compute_audio_stream_grpo_token_loss
 
@@ -25,7 +25,11 @@ def test_silence_restraint_and_looping_penalty():
     assert r_ok == pytest.approx(1.0)
     assert m_ok["restraint_ok"] == 1.0
 
-    one_ft = [parse_stream_action("<unused1> 100 minus 11 leaves 89.", tick=50, wait_token="<unused0>", say_token="<unused1>")]
+    one_ft = [
+        parse_stream_action(
+            "<unused1> 100 minus 11 leaves 89.", tick=50, wait_token="<unused0>", say_token="<unused1>"
+        )
+    ]
     r_1, _ = score_audio_stream_rollout(neg_record, one_ft, wait_token="<unused0>", say_token="<unused1>")
     assert r_1 == pytest.approx(-1.0)
 
@@ -53,12 +57,20 @@ def test_positive_missed_reply_loses_and_trailing_repeat_penalized():
     early_a = [parse_stream_action("<unused1> Oslo.", tick=5, wait_token="<unused0>", say_token="<unused1>")]
     r_early, _ = score_audio_stream_rollout(pos_record, early_a, wait_token="<unused0>", say_token="<unused1>")
 
-    good_a = [parse_stream_action("<unused1> Oslo is the capital of Norway.", tick=12, wait_token="<unused0>", say_token="<unused1>")]
+    good_a = [
+        parse_stream_action(
+            "<unused1> Oslo is the capital of Norway.", tick=12, wait_token="<unused0>", say_token="<unused1>"
+        )
+    ]
     r_good, _ = score_audio_stream_rollout(pos_record, good_a, wait_token="<unused0>", say_token="<unused1>")
 
     repeat_a = [
-        parse_stream_action("<unused1> Oslo is the capital of Norway.", tick=12, wait_token="<unused0>", say_token="<unused1>"),
-        parse_stream_action("<unused1> Oslo is the capital of Norway.", tick=45, wait_token="<unused0>", say_token="<unused1>"),
+        parse_stream_action(
+            "<unused1> Oslo is the capital of Norway.", tick=12, wait_token="<unused0>", say_token="<unused1>"
+        ),
+        parse_stream_action(
+            "<unused1> Oslo is the capital of Norway.", tick=45, wait_token="<unused0>", say_token="<unused1>"
+        ),
     ]
     r_rep, _ = score_audio_stream_rollout(pos_record, repeat_a, wait_token="<unused0>", say_token="<unused1>")
 
@@ -94,11 +106,20 @@ def test_native_multi_tool_formatting_and_reward():
     }
     good = [
         parse_stream_action(call, tick=17, wait_token="<unused0>", say_token="<unused1>"),
-        parse_stream_action("<unused1> Order ZX99 has shipped.", tick=23, wait_token="<unused0>", say_token="<unused1>"),
+        parse_stream_action(
+            "<unused1> Order ZX99 has shipped.", tick=23, wait_token="<unused0>", say_token="<unused1>"
+        ),
     ]
     wrong_tool = [
-        parse_stream_action(format_gemma_tool_call("wrong_fn", {"order_id": "ZX99"}), tick=17, wait_token="<unused0>", say_token="<unused1>"),
-        parse_stream_action("<unused1> Order ZX99 has shipped.", tick=23, wait_token="<unused0>", say_token="<unused1>"),
+        parse_stream_action(
+            format_gemma_tool_call("wrong_fn", {"order_id": "ZX99"}),
+            tick=17,
+            wait_token="<unused0>",
+            say_token="<unused1>",
+        ),
+        parse_stream_action(
+            "<unused1> Order ZX99 has shipped.", tick=23, wait_token="<unused0>", say_token="<unused1>"
+        ),
     ]
     r_good, _ = score_audio_stream_rollout(rec, good, wait_token="<unused0>", say_token="<unused1>")
     r_wrong, _ = score_audio_stream_rollout(rec, wrong_tool, wait_token="<unused0>", say_token="<unused1>")
@@ -157,8 +178,16 @@ def test_codex_regression_fixes():
         "window_max_t": 4.0,
         "events": [{"t": 2.4, "action": "<say> Oslo is the capital of Norway."}],
     }
-    good = [parse_stream_action("<unused1> Oslo is the capital of Norway.", tick=12, wait_token="<unused0>", say_token="<unused1>")]
-    wrong = [parse_stream_action("<unused1> Banana umbrella purple elephant.", tick=12, wait_token="<unused0>", say_token="<unused1>")]
+    good = [
+        parse_stream_action(
+            "<unused1> Oslo is the capital of Norway.", tick=12, wait_token="<unused0>", say_token="<unused1>"
+        )
+    ]
+    wrong = [
+        parse_stream_action(
+            "<unused1> Banana umbrella purple elephant.", tick=12, wait_token="<unused0>", say_token="<unused1>"
+        )
+    ]
     r_good, _ = score_audio_stream_rollout(pos_rec, good, wait_token="<unused0>", say_token="<unused1>")
     r_wrong, _ = score_audio_stream_rollout(pos_rec, wrong, wait_token="<unused0>", say_token="<unused1>")
     assert r_good > r_wrong + 0.25
@@ -186,14 +215,18 @@ def test_codex_regression_fixes():
     # 4. Group-level DAPO denominator preserves wait_token_weight on all-wait trajectories
     pol_w = torch.tensor([-0.5, -0.5], requires_grad=True)
     loss_w, _ = compute_audio_stream_grpo_token_loss(
-        pol_w, pol_w.detach(), pol_w.detach(), torch.tensor(1.0), torch.tensor([0.25, 0.25]),
-        kl_beta=0.0, group_weight_normalizer=2.5,
+        pol_w,
+        pol_w.detach(),
+        pol_w.detach(),
+        torch.tensor(1.0),
+        torch.tensor([0.25, 0.25]),
+        kl_beta=0.0,
+        group_weight_normalizer=2.5,
     )
     loss_w.backward()
     assert pol_w.grad[0].item() == pytest.approx(-0.25 / 2.5, abs=1e-5)
 
     # 5. Multiple native tool calls emitted on the same tick parse cleanly into distinct actions
-    from halo.data.audio_stream_rewards import parse_stream_actions
 
     two_calls = (
         '<|tool_call>call:track_order{order_id:<|"|>GG5<|"|>}<tool_call|>'
@@ -207,3 +240,5 @@ def test_codex_regression_fixes():
     assert dict(parsed_multi[1].tool_args) == {"product_id": "X1", "quantity": "1"}
 
 
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

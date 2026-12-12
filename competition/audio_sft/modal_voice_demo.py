@@ -1,10 +1,9 @@
-"""Live 200 ms streaming browser voice demo for Halo Gemma-4 12B (`v13-sft`) on Modal H100.
+"""Streaming voice demo for the v14 Gemma adapter.
 
-Strictly 3 native actions (wait / say / call:delegate{query}) trained via pure native Halo SFT
-(NO GRPO, NO DPO) on verified real-human & Orpheus-3B full-duplex audio, wired to a real async
-big model behind `call:delegate{query}`.
-Deploy with a persistent URL (scales to zero after 10 min idle):
-  modal deploy competition/audio_sft/modal_voice_demo.py
+Every 200 ms Gemma can wait, speak or delegate. The app owns cancellation and presents the
+worker's reply at the next opening. The worker has no search or account access.
+
+Deploy with `modal deploy competition/audio_sft/modal_voice_demo.py`.
 """
 
 # ruff: noqa: PLC0415, T201
@@ -13,20 +12,32 @@ import asyncio
 import contextlib
 import json
 import os
-import re
 import time
-import urllib.error
-import urllib.request
+from collections import deque
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 import modal
 
-from competition.audio_sft.modal_stream_v3 import MODEL_ID, REPO_ROOT, _load_hf_secret, data_volume, hf_volume
+from competition.audio_sft.modal_stream_v3 import (
+    MODEL_ID,
+    REPO_ROOT,
+    _load_hf_secret,
+    data_volume,
+    hf_volume,
+    mount_source,
+    voice_image,
+)
 from competition.audio_sft.stream_compiler import GEMMA4_REVISION
+from competition.audio_sft.voice_session import (
+    SAY_TOKEN,
+    WAIT_TOKEN,
+    History,
+    VoiceSession,
+    decode_action,
+)
 
-WAIT_TOKEN = "<unused0>"
-SAY_TOKEN = "<unused1>"
 MODEL_TAG = "v14_sft_ep2"
 V10B_ADAPTERS = [
     "/mnt/data/halo_audio_v14/checkpoints/gemma4-12b-audio-v14-warmup",
@@ -40,7 +51,7 @@ PRESET_EXAMPLES: dict[str, dict[str, Any]] = {
     "delegate_seattle_flat": {
         "id": "delegate_seattle_flat",
         "label": "Delegate: Find Seattle Flat (16s)",
-        "desc": "Held-out unseen voice: delegates apartment search via call:delegate{query} to the live async big model, then reports back.",
+        "desc": "The speaker asks for Seattle apartments. The worker can explain its limits or suggest a search.",
         "wav_path": "/mnt/data/halo_audio_v12_v2/wavs/orpheus/v12v2_ht_eval_eval_seattle_flat.wav",
         "system_prompt": DEFAULT_SYSTEM_PROMPT,
         "bg": [],
@@ -48,7 +59,7 @@ PRESET_EXAMPLES: dict[str, dict[str, Any]] = {
     "delegate_barge_in": {
         "id": "delegate_barge_in",
         "label": "Barge-In Redirect: Miami -> Tampa (20s)",
-        "desc": "Held-out unseen voice: starts delegating Miami hotels, user interrupts to switch to Tampa under $200, model redirects via delegate.",
+        "desc": "The speaker switches from Miami to Tampa under $200. Check that only the revised request gets a reply.",
         "wav_path": "/mnt/data/halo_audio_v12_v2/wavs/orpheus/v12v2_bi_eval_eval_bi_hotel.wav",
         "system_prompt": DEFAULT_SYSTEM_PROMPT,
         "bg": [],
@@ -56,7 +67,7 @@ PRESET_EXAMPLES: dict[str, dict[str, Any]] = {
     "delegate_async_chat": {
         "id": "delegate_async_chat",
         "label": "Async Delegate + Live Chat (16s)",
-        "desc": "Held-out unseen voice: delegates SQLite vs Redis comparison to the live big model, answers Redis port 6379 while it runs, then reports back.",
+        "desc": "The speaker requests a SQLite and Redis comparison, then asks for the Redis port while waiting.",
         "wav_path": "/mnt/data/halo_audio_v12_v2/wavs/orpheus/v12v2_del_eval_eval_del_ok.wav",
         "system_prompt": DEFAULT_SYSTEM_PROMPT,
         "bg": [],
@@ -104,7 +115,7 @@ def _demo_secrets() -> modal.Secret:
     return modal.Secret.from_dict(creds)
 
 
-def _run_delegate_llm_sync(query: str, history: list[tuple[str, str]]) -> str:
+async def _run_delegate(query: str, history: History, supersedes: str | None) -> str:
     """Call a real external LLM asynchronously behind call:delegate{query} without blocking the 200 ms loop."""
     openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
     openai_key = os.getenv("OPENAI_API_KEY", "").strip()
@@ -117,81 +128,48 @@ def _run_delegate_llm_sync(query: str, history: list[tuple[str, str]]) -> str:
         api_key = openai_key
         model_name = os.getenv("HALO_DELEGATE_MODEL", "gpt-4.1-mini")
     else:
-        return f"Background worker ready (no external LLM key configured) for query: {query}"
+        raise ConnectionError("No worker API key configured.")
 
     messages: list[dict[str, str]] = [
         {
             "role": "system",
             "content": (
-                "You are the asynchronous background worker behind a real-time voice interaction model. "
-                "Answer the delegated request concisely in 1-2 short plain sentences with concrete facts or options. "
-                "Do not use markdown, bullet lists, or emojis. "
-                "If the request asks to cancel a prior task, acknowledge the cancellation briefly."
+                "Write a brief answer for the user, in one or two spoken sentences. "
+                "You have no tools, account access or live data. Say so when needed. "
+                "Never invent a lookup, a live fact, a cancellation or completion of an external action. "
+                "Do not use markdown, bullet lists, or emojis."
             ),
         }
     ]
     for prev_q, prev_a in history[-3:]:
         messages.append({"role": "user", "content": prev_q})
         messages.append({"role": "assistant", "content": prev_a})
+    if supersedes:
+        query = (
+            f"Withdrawn request (only context for references): {supersedes}\n"
+            f"Current request (answer this one only): {query}"
+        )
     messages.append({"role": "user", "content": query})
 
-    body = json.dumps({"model": model_name, "messages": messages, "max_tokens": 140, "temperature": 0.2}).encode(
-        "utf-8"
-    )
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "halo-interaction-demo/1.0",
-        },
-        method="POST",
-    )
+    body = {"model": model_name, "messages": messages, "max_tokens": 140, "temperature": 0.2}
     try:
-        with urllib.request.urlopen(req, timeout=18) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        text = str(payload["choices"][0]["message"]["content"]).strip()
-        return re.sub(r"\s+", " ", text).replace("<", "").replace(">", "")[:420]
-    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, ValueError) as exc:
-        return f"Background worker error ({type(exc).__name__}) while handling: {query[:120]}"
+        async with (
+            aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as client,
+            client.post(url, json=body, headers={"Authorization": f"Bearer {api_key}"}) as response,
+        ):
+            response.raise_for_status()
+            payload = await response.json()
+        choice = payload["choices"][0]
+        if choice["finish_reason"] != "stop":
+            raise ValueError("Incomplete worker reply")
+        return choice["message"]["content"]
+    except TimeoutError as exc:
+        raise TimeoutError("The worker timed out.") from exc
+    except (aiohttp.ClientError, KeyError, IndexError, TypeError, ValueError) as exc:
+        raise ConnectionError("The worker did not return a complete answer.") from exc
 
-demo_image = (
-    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:hopper-1.3.0")
-    .entrypoint([])
-    .pip_install("fastapi", "uvicorn[standard]", "websockets")
-    .env(
-        {
-            "PYTHONPATH": "/workspace",
-            "CUDA_DEVICE_MAX_CONNECTIONS": "1",
-            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-            "HF_HOME": "/mnt/hf/huggingface",
-            "HF_DATASETS_CACHE": "/tmp/hf_datasets",
-            "TMPDIR": "/tmp/halo_tmp",
-            "TOKENIZERS_PARALLELISM": "false",
-        }
-    )
-    .add_local_dir(
-        REPO_ROOT,
-        remote_path="/workspace",
-        ignore=[
-            ".git",
-            ".git/**",
-            ".env",
-            ".env.*",
-            ".audit",
-            ".audit/**",
-            ".arden-tmp",
-            ".arden-tmp/**",
-            "checkpoints",
-            "checkpoints/**",
-            "**/__pycache__",
-            "**/*.pyc",
-            ".pytest_cache",
-            ".pytest_cache/**",
-        ],
-    )
-)
+
+demo_image = mount_source(voice_image.pip_install("fastapi", "uvicorn[standard]", "websockets"))
 app = modal.App("halo-audio-voice-demo")
 hf_secret = _demo_secrets()
 
@@ -287,7 +265,7 @@ HTML_PAGE = r"""<!doctype html>
       </select>
       <button id="btnRefreshMics" class="secondary">Refresh Mics</button>
       <label class="chk"><input type="checkbox" id="chkHighPass" checked /> 85 Hz pop filter</label>
-      <label class="chk"><input type="checkbox" id="chkRawMic" checked /> Raw mic (no browser noise-gate)</label>
+      <label class="chk"><input type="checkbox" id="chkRawMic" checked /> Skip noise suppression</label>
     </div>
     <div id="micWarn" style="display:none;margin-top:8px;padding:8px 10px;border-radius:6px;background:#2b1d0c;border:1px solid #9e6a03;font-size:12px;color:#f2cc60;"></div>
     <div class="row" style="margin-top:10px;">
@@ -295,6 +273,11 @@ HTML_PAGE = r"""<!doctype html>
       <div class="meter-wrap"><div id="meter" class="meter-bar"></div></div>
       <label class="chk"><input type="checkbox" id="chkTts" /> Speak replies aloud</label>
       <label class="chk"><input type="checkbox" id="chkAutoReset" /> Auto-reset after reply</label>
+    </div>
+    <div class="row" style="margin-top:10px;">
+      <select id="toolReqId" style="flex:1;min-width:180px;max-width:100%;" aria-label="Pending request" disabled><option value="">No pending requests</option></select>
+      <button id="btnCancel" class="secondary" disabled>Cancel request</button>
+      <label class="chk"><input type="checkbox" id="holdResults" /> Hold worker replies</label>
     </div>
     <div style="margin-top:10px;">
       <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px;">System Prompt (free-form — applied on Start / Reset)</div>
@@ -308,7 +291,7 @@ HTML_PAGE = r"""<!doctype html>
   </div>
 
   <div class="card">
-    <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">Real-Audio Held-Out Examples (plays audio aloud + streams 200 ms ticks live on H100)</div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">Recorded examples with synthetic voices (plays audio aloud and streams every 200 ms)</div>
     <div id="presets" class="row"></div>
     <div id="presetDesc" style="font-size:12px;color:var(--muted);margin-top:8px;"></div>
   </div>
@@ -319,22 +302,21 @@ HTML_PAGE = r"""<!doctype html>
   </div>
 
   <div class="card">
-    <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">Model Actions &amp; Live Tool Weaving</div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">Voice turns and worker replies</div>
     <div id="feed" class="feed"></div>
     <div class="row" style="margin-top:12px;">
-      <input id="toolReqId" type="text" value="r1" style="flex:0 0 70px;min-width:60px;" title="Request ID" />
-      <input id="toolText" type="text" placeholder="Type a background tool result to weave into the live stream (e.g. NVDA is $142.30)" />
-      <button id="btnInject" class="secondary">Inject &lt;|tool_response&gt;</button>
+      <input id="toolText" type="text" placeholder="Manual reply for the selected request" maxlength="600" />
+      <button id="btnInject" class="secondary" disabled>Submit test reply</button>
     </div>
   </div>
 
   <div class="card">
     <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Live microphone checks</div>
     <ul class="tips">
-      <li><b>Open-mic silence:</b> Click Start Listening and stay completely silent for 30+ seconds. Expect 100% <code>·</code> (wait) ticks.</li>
-      <li><b>Direct QA &amp; mid-thought pauses:</b> Ask a question naturally (even with a 1-2s pause mid-sentence). Model waits until you finish, answers once, then stays silent.</li>
-      <li><b>Live async delegation:</b> Ask it to search, compare, plan, or look something up — it fires <code>call:delegate{query}</code> to a real background LLM while staying live, then weaves the answer in when ready.</li>
-      <li><b>Any custom instruction:</b> Edit the free-form System Prompt (e.g., translate to German, interview copilot, pirate, 5 words max) and click Start / Reset.</li>
+      <li>Pause midway through a question and check whether the assistant waits for you to finish.</li>
+      <li>To stop a job reliably, select it and click <b>Cancel request</b>. The model can miss spoken cancellations.</li>
+      <li><b>Hold worker replies</b> keeps finished answers queued. Uncheck it to release them when the conversation is quiet.</li>
+      <li>The worker can compare or plan. It has no live tools or account access. Cancelling stops the local request and discards its answer.</li>
     </ul>
   </div>
 </div>
@@ -348,8 +330,12 @@ let audioCtx = null;
 let mediaStream = null;
 let procNode = null;
 let pcmQueue = [];
-let speakingTts = false;
-let reqCounter = 0;
+const utterances = new Set();
+let pendingSpeech = null;
+let resetAfterReply = false;
+let presetTicks = 0;
+let generation = 0;
+let configuring = false;
 let presetTimer = null;
 let presetAudioSrc = null;
 let presetList = [];
@@ -386,28 +372,54 @@ function appendFeed(cls, meta, body) {
 function downsample(float32, inSr, outSr) {
   if (inSr === outSr) return float32;
   const ratio = inSr / outSr;
-  const outLen = Math.floor(float32.length / ratio);
+  const outLen = Math.round(float32.length / ratio);
   const out = new Float32Array(outLen);
   for (let i = 0; i < outLen; i++) {
     const start = Math.floor(i * ratio);
     const end = Math.min(float32.length, Math.floor((i + 1) * ratio));
     let sum = 0;
     for (let j = start; j < end; j++) sum += float32[j];
-    out[i] = sum / Math.max(1, end - start);
+    out[i] = end > start ? sum / (end - start) : float32[start];
   }
   return out;
 }
 
+function sendControl(payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
+}
+
+function stopSpeech() {
+  pendingSpeech = null;
+  resetAfterReply = false;
+  if (!utterances.size) return;
+  utterances.clear();
+  window.speechSynthesis.cancel();
+  sendControl({ type: "playback", active: false });
+}
+
 function speakAloud(text) {
   if (!$("chkTts").checked || !("speechSynthesis" in window)) return;
-  try {
-    window.speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text);
-    speakingTts = true;
-    u.onend = () => { setTimeout(() => { speakingTts = false; }, 250); };
-    u.onerror = () => { speakingTts = false; };
-    window.speechSynthesis.speak(u);
-  } catch (e) { speakingTts = false; }
+  const u = new SpeechSynthesisUtterance(text);
+  u.onend = u.onerror = () => {
+    if (utterances.delete(u) && !utterances.size) sendControl({type: "playback", active: false});
+  };
+  if (!utterances.size) sendControl({ type: "playback", active: true });
+  utterances.add(u);
+  try { window.speechSynthesis.speak(u); } catch (e) { u.onerror(); }
+}
+
+function showPending(ids, event = {}) {
+  const sel = $("toolReqId");
+  const previous = sel.value;
+  if (Array.from(sel.options, o => o.value).join() !== ids.join()) {
+    const labels = new Map(Array.from(sel.options, o => [o.value, o.text]));
+    if (event.request_id && event.display) labels.set(event.request_id, event.request_id + " · " + event.display);
+    sel.replaceChildren(...ids.map(id => new Option(labels.get(id) || id, id)));
+    if (!ids.length) sel.add(new Option("No pending requests", ""));
+    else sel.value = ids.includes(previous) ? previous : ids.at(-1);
+    if (sel.value !== previous) $("toolText").value = "";
+  }
+  sel.disabled = $("btnInject").disabled = $("btnCancel").disabled = ids.length === 0;
 }
 
 const WORKLET_CODE = `
@@ -477,12 +489,11 @@ function handlePcmFrame(raw) {
   const rms = Math.sqrt(sumSq / raw.length);
   $("meter").style.width = Math.min(100, Math.round(rms * 450)) + "%";
 
-  const ds = downsample(raw, audioCtx.sampleRate, TARGET_SR);
-  for (let i = 0; i < ds.length; i++) {
-    pcmQueue.push(speakingTts ? 0 : ds[i]);
-  }
-  while (pcmQueue.length >= TICK_SAMPLES) {
-    const chunk = pcmQueue.splice(0, TICK_SAMPLES);
+  // Resample whole ticks. Rounding each 128-sample worklet block loses 1/64 of 48 kHz audio.
+  const inputTick = audioCtx.sampleRate * TICK_SAMPLES / TARGET_SR;
+  for (const sample of raw) pcmQueue.push(sample);
+  while (pcmQueue.length >= inputTick) {
+    const chunk = downsample(pcmQueue.splice(0, inputTick), audioCtx.sampleRate, TARGET_SR);
     const i16 = new Int16Array(TICK_SAMPLES);
     for (let i = 0; i < TICK_SAMPLES; i++) {
       const s = Math.max(-1, Math.min(1, chunk[i]));
@@ -494,6 +505,7 @@ function handlePcmFrame(raw) {
 
 async function startListening() {
   stopListening(true);
+  const current = generation;
   $("btnStart").disabled = true;
   setStatus("requesting mic...");
   let activeLabel = "";
@@ -501,25 +513,30 @@ async function startListening() {
     const rawMic = $("chkRawMic").checked;
     const chosenId = $("micSelect").value;
     const audioConstraints = {
-      echoCancellation: !rawMic,
+      echoCancellation: true,
       noiseSuppression: !rawMic,
       autoGainControl: !rawMic,
       channelCount: 1,
     };
     if (chosenId) audioConstraints.deviceId = { exact: chosenId };
-    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+    if (current !== generation) { stream.getTracks().forEach(t => t.stop()); return; }
+    mediaStream = stream;
     const track = mediaStream.getAudioTracks()[0];
     activeLabel = track ? track.label : "";
     const settings = track && track.getSettings ? track.getSettings() : {};
     await refreshMicList(false);
+    if (current !== generation) return;
     if (track && settings.deviceId) $("micSelect").value = settings.deviceId;
     checkBluetoothWarning();
 
     // Open AudioContext at hardware native rate (usually 48 kHz) then cleanly downsample — avoids OS SCO/16k fallback!
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     if (audioCtx.state === "suspended") await audioCtx.resume();
+    if (current !== generation) return;
     appendFeed("tool", "MIC ACTIVE", `${activeLabel || "default"} | native=${audioCtx.sampleRate} Hz | ch=${settings.channelCount || 1}`);
   } catch (err) {
+    if (current !== generation) return;
     setStatus("mic error: " + err.message);
     stopListening();
     return;
@@ -532,9 +549,11 @@ async function startListening() {
   attachWsHandlers(ws);
 
   ws.onopen = async () => {
-    ws.send(JSON.stringify({ type: "configure", system_prompt: $("sysPrompt").value }));
+    if (current !== generation) return;
+    configure({system_prompt: $("sysPrompt").value});
     try {
       if (audioCtx.state === "suspended") await audioCtx.resume();
+      if (current !== generation) return;
       const src = audioCtx.createMediaStreamSource(mediaStream);
       let head = src;
       if ($("chkHighPass").checked) {
@@ -562,14 +581,15 @@ async function startListening() {
         const blobUrl = URL.createObjectURL(new Blob([WORKLET_CODE], { type: "application/javascript" }));
         await audioCtx.audioWorklet.addModule(blobUrl);
         URL.revokeObjectURL(blobUrl);
+        if (current !== generation) return;
         procNode = new AudioWorkletNode(audioCtx, "pcm-capture");
-        procNode.port.onmessage = (ev) => handlePcmFrame(ev.data);
+        procNode.port.onmessage = (ev) => { if (current === generation) handlePcmFrame(ev.data); };
         head.connect(procNode);
         procNode.connect(silentGain);
         silentGain.connect(audioCtx.destination);
       } else {
         procNode = audioCtx.createScriptProcessor(2048, 1, 1);
-        procNode.onaudioprocess = (ev) => handlePcmFrame(ev.inputBuffer.getChannelData(0));
+        procNode.onaudioprocess = (ev) => { if (current === generation) handlePcmFrame(ev.inputBuffer.getChannelData(0)); };
         head.connect(procNode);
         procNode.connect(silentGain);
         silentGain.connect(audioCtx.destination);
@@ -577,6 +597,7 @@ async function startListening() {
       setStatus(`listening (${audioCtx.sampleRate}Hz -> 16k)`, true);
       $("btnStop").disabled = false;
     } catch (err) {
+      if (current !== generation) return;
       setStatus("audio error: " + err.message);
       stopListening();
     }
@@ -584,6 +605,11 @@ async function startListening() {
 }
 
 function stopListening(closeWs = true) {
+  generation++;
+  stopSpeech();
+  pcmQueue = [];
+  presetTicks = 0;
+  showPending([]);
   if (presetTimer) { clearInterval(presetTimer); presetTimer = null; }
   if (presetAudioSrc) { try { presetAudioSrc.stop(); } catch (e) {} presetAudioSrc = null; }
   if (procNode) { try { procNode.disconnect(); } catch (e) {} procNode = null; }
@@ -599,8 +625,22 @@ function stopListening(closeWs = true) {
 
 function attachWsHandlers(sock) {
   sock.onmessage = (ev) => {
+    if (sock !== ws) return;
+    if (ev.data instanceof ArrayBuffer) {
+      const samples = new Int16Array(ev.data);
+      if (!samples.length) return appendFeed("tool", "DEBUG", "No recording yet.");
+      const buf = audioCtx.createBuffer(1, samples.length, TARGET_SR);
+      buf.copyToChannel(Float32Array.from(samples, s => s / 32768), 0);
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(audioCtx.destination);
+      src.start();
+      return;
+    }
     const d = JSON.parse(ev.data);
     if (d.type === "reset_ok" || d.type === "configured") {
+      configuring = false;
+      showPending([]);
       $("ticks").innerHTML = "";
       $("clock").textContent = "0.0s | 0 ticks";
       appendFeed(
@@ -612,11 +652,42 @@ function attachWsHandlers(sock) {
       );
       return;
     }
-    if (d.type === "tool_queued") {
-      appendFeed("tool", `TOOL RESPONSE (${d.request_id || "live"})`, d.result);
-      return;
+    if (configuring) return;
+    if (d.pending) showPending(d.pending, d);
+    if (d.type === "request_status") {
+      const msg = d.action === "cancel" ? "Cancelled" : "Test reply queued";
+      appendFeed("tool", d.request_id, d.ok ? msg : "Request unavailable or reply invalid.");
     }
+    if (d.type === "error") appendFeed("tool", "ERROR", d.message);
+    if (d.type === "diagnosis") appendFeed("tool", "SERVER DIAGNOSIS", JSON.stringify(d.result));
     if (d.type === "tick") {
+      if (d.speech && utterances.size) stopSpeech();
+      if (d.speech || d.pending.length || d.kind === "tool") resetAfterReply = false;
+      if (pendingSpeech && (d.kind !== "wait" || d.tick_count > pendingSpeech.until)) pendingSpeech = null;
+      if (pendingSpeech && !d.speech && d.caught_up) {
+        speakAloud(pendingSpeech.text);
+        pendingSpeech = null;
+      }
+      if (d.cancelled) appendFeed("tool", d.cancelled, "Cancelled");
+      if (d.notice) appendFeed("tool", "REQUEST", d.notice);
+      if (d.failure) appendFeed("tool", d.failure.request_id, d.failure.message);
+      if (d.delivery) {
+        appendFeed("say", d.delivery.source + " · " + d.delivery.request_id, d.delivery.text);
+        speakAloud(d.delivery.text);
+        resetAfterReply = $("chkAutoReset").checked && !presetTicks && !d.pending.length;
+      }
+      if (presetTimer && d.tick_count >= presetTicks + 5 && !d.pending.length && !pendingSpeech && d.caught_up && d.kind === "wait") {
+        clearInterval(presetTimer);
+        presetTimer = null;
+        sock.close();
+        ws = null;
+        if (audioCtx) { audioCtx.close(); audioCtx = null; }
+        presetAudioSrc = null;
+        setStatus("preset done");
+        $("btnStart").disabled = false;
+        $("btnStop").disabled = !utterances.size;
+        $("meter").style.width = "0%";
+      }
       $("clock").textContent = `${(d.tick_count * 0.2).toFixed(1)}s | ${d.tick_count} ticks`;
       $("lat").textContent = `lat: ${d.latency_ms} ms`;
       if (d.rms !== undefined) $("srvRms").textContent = `rms: ${d.rms.toFixed(4)}`;
@@ -630,17 +701,17 @@ function attachWsHandlers(sock) {
       appendTick(d.kind);
       if (d.kind === "say") {
         appendFeed("say", `tick #${d.tick_count} (${(d.tick_count*0.2).toFixed(1)}s) | ${d.latency_ms} ms | <unused1>`, d.text);
-        speakAloud(d.text);
-        if ($("chkAutoReset").checked && !presetTimer) resetStream();
+        if (!d.speech && d.caught_up) speakAloud(d.text);
+        else if ($("chkTts").checked) pendingSpeech = {text: d.text, until: d.tick_count + 15};
+        resetAfterReply = $("chkAutoReset").checked && !presetTicks && !d.pending.length;
       } else if (d.kind === "tool") {
-        reqCounter += 1;
-        $("toolReqId").value = "r" + reqCounter;
-        const label = d.tool_name ? `call:${d.tool_name}` : "tool_call";
-        appendFeed("toolcall", `tick #${d.tick_count} (${(d.tick_count*0.2).toFixed(1)}s) | ${d.latency_ms} ms | ${label}`, d.display || d.raw_text);
+        appendFeed("toolcall", "delegate · " + (d.request_id || "control"), d.display);
       }
+      if (resetAfterReply && !utterances.size && !pendingSpeech && !d.speech && d.caught_up) resetStream();
     }
   };
   sock.onclose = () => {
+    if (sock !== ws) return;
     setStatus("disconnected");
     stopListening(false);
   };
@@ -648,6 +719,7 @@ function attachWsHandlers(sock) {
 
 async function runPreset(ex) {
   stopListening(true);
+  const current = generation;
   $("ticks").innerHTML = "";
   $("feed").innerHTML = "";
   $("presetDesc").textContent = ex.desc;
@@ -657,6 +729,7 @@ async function runPreset(ex) {
 
   const wavResp = await fetch(`/examples/${ex.id}.wav`);
   const wavBuf = await wavResp.arrayBuffer();
+  if (current !== generation) return;
   const view = new DataView(wavBuf);
   let pos = 12;
   let dataOffset = 44;
@@ -671,6 +744,7 @@ async function runPreset(ex) {
 
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
   const decoded = await audioCtx.decodeAudioData(wavBuf.slice(0));
+  if (current !== generation) return;
 
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   ws = new WebSocket(`${proto}//${location.host}/ws`);
@@ -678,7 +752,8 @@ async function runPreset(ex) {
   attachWsHandlers(ws);
 
   ws.onopen = () => {
-    ws.send(JSON.stringify({ type: "configure", preset_id: ex.id }));
+    if (current !== generation) return;
+    configure({preset_id: ex.id});
     setStatus(`playing ${ex.id} (200ms)`, true);
     appendFeed("tool", "PRESET", `${ex.label} — ${ex.desc}`);
     presetAudioSrc = audioCtx.createBufferSource();
@@ -686,30 +761,14 @@ async function runPreset(ex) {
     presetAudioSrc.connect(audioCtx.destination);
     presetAudioSrc.start();
 
-    const bgByTick = {};
-    for (const b of (ex.bg || [])) {
-      (bgByTick[b.tick] = bgByTick[b.tick] || []).push(b);
-    }
-    const totalTicks = Math.ceil(pcm16.length / TICK_SAMPLES);
+    presetTicks = Math.ceil(pcm16.length / TICK_SAMPLES);
     let t = 0;
-
     const sendNext = () => {
-      if (!ws || ws.readyState !== WebSocket.OPEN || t >= totalTicks) {
-        if (presetTimer) { clearInterval(presetTimer); presetTimer = null; }
-        setStatus("preset done");
-        $("btnStart").disabled = false;
-        $("btnStop").disabled = true;
-        $("meter").style.width = "0%";
+      if (current !== generation || !ws || ws.readyState !== WebSocket.OPEN) return;
+      if (t > presetTicks + 375) {
+        stopListening();
+        setStatus("preset timed out");
         return;
-      }
-      if (bgByTick[t]) {
-        for (const b of bgByTick[t]) {
-          if (b.raw_response) {
-            ws.send(JSON.stringify({ type: "inject_raw_tool_response", raw_response: b.raw_response, display: b.display || b.raw_response }));
-          } else {
-            ws.send(JSON.stringify({ type: "inject_tool_response", request_id: b.request_id, result: b.result }));
-          }
-        }
       }
       const chunk = new Int16Array(TICK_SAMPLES);
       const slice = pcm16.subarray(t * TICK_SAMPLES, (t + 1) * TICK_SAMPLES);
@@ -743,11 +802,18 @@ async function loadPresets() {
 }
 loadPresets();
 
+function configure(options) {
+  configuring = true;
+  pcmQueue = [];
+  showPending([]);
+  sendControl({type: "configure", hold: $("holdResults").checked, ...options});
+}
+
 function resetStream() {
-  reqCounter = 0;
-  $("toolReqId").value = "r1";
+  stopSpeech();
+  if (presetTicks) stopListening();
   if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: "configure", system_prompt: $("sysPrompt").value }));
+    configure({system_prompt: $("sysPrompt").value});
   } else {
     $("ticks").innerHTML = "";
     $("feed").innerHTML = "";
@@ -757,43 +823,22 @@ function resetStream() {
 
 function injectTool() {
   const result = $("toolText").value.trim();
-  const reqId = $("toolReqId").value.trim() || "r1";
-  if (!result || !ws || ws.readyState !== WebSocket.OPEN) return;
-  ws.send(JSON.stringify({ type: "inject_tool_response", request_id: reqId, result }));
+  if (!result || !$("toolReqId").value) return;
+  sendControl({type: "inject_tool_response", request_id: $("toolReqId").value, result});
   $("toolText").value = "";
 }
 
-async function playServerAudio() {
-  try {
-    const resp = await fetch("/debug/last_audio.wav?t=" + Date.now());
-    if (!resp.ok) { appendFeed("tool", "DEBUG", "No recorded audio yet."); return; }
-    const buf = await resp.arrayBuffer();
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const dec = await ctx.decodeAudioData(buf);
-    const src = ctx.createBufferSource();
-    src.buffer = dec;
-    src.connect(ctx.destination);
-    src.start();
-    appendFeed("tool", "DEBUG PLAYBACK", `Playing ${dec.duration.toFixed(1)}s of exact 16 kHz audio received by server.`);
-  } catch (e) { appendFeed("tool", "DEBUG", "Playback error: " + e.message); }
-}
-
-async function checkModelHeard() {
-  appendFeed("tool", "DEBUG", "Asking model (non-streaming) to transcribe & answer your last recording...");
-  try {
-    const resp = await fetch("/debug/diagnose_last");
-    const d = await resp.json();
-    appendFeed("tool", "SERVER DIAGNOSIS", JSON.stringify(d));
-  } catch (e) { appendFeed("tool", "DEBUG", "Diagnose error: " + e.message); }
-}
-
+$("toolReqId").onchange = () => { $("toolText").value = ""; };
+$("btnCancel").onclick = () => sendControl({type: "cancel", request_id: $("toolReqId").value});
+$("holdResults").onchange = () => sendControl({type: "hold", active: $("holdResults").checked});
+$("chkTts").onchange = () => { if (!$("chkTts").checked) stopSpeech(); };
 $("btnStart").onclick = startListening;
 $("btnStop").onclick = () => stopListening(true);
 $("btnReset").onclick = resetStream;
 $("btnRefreshMics").onclick = () => refreshMicList(true);
 $("micSelect").onchange = checkBluetoothWarning;
-$("btnPlayback").onclick = playServerAudio;
-$("btnTranscribe").onclick = checkModelHeard;
+$("btnPlayback").onclick = () => sendControl({type: "play_recording"});
+$("btnTranscribe").onclick = () => sendControl({type: "diagnose"});
 $("btnInject").onclick = injectTool;
 $("toolText").addEventListener("keydown", (e) => { if (e.key === "Enter") injectTool(); });
 refreshMicList(false);
@@ -822,6 +867,7 @@ class VoiceStreamServer:
         from peft import PeftModel
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
+        from competition.audio_sft.voice_activity import new_detector
         from halo.data.audio_stream import (
             AUDIO_TOKEN_ID,
             AUDIO_TOKENS_PER_TICK,
@@ -831,6 +877,7 @@ class VoiceStreamServer:
         )
 
         t0 = time.monotonic()
+        new_detector()
         self.processor = AutoProcessor.from_pretrained(MODEL_ID, revision=GEMMA4_REVISION)
         self.model = AutoModelForImageTextToText.from_pretrained(
             MODEL_ID,
@@ -857,13 +904,20 @@ class VoiceStreamServer:
         self.audio_token_id = AUDIO_TOKEN_ID
         self.audio_tokens_per_tick = AUDIO_TOKENS_PER_TICK
         self.gpu_lock = asyncio.Lock()
-        self.last_mic_chunks: list[Any] = []
-        self.last_mic_stats: list[tuple[int, float, float, float]] = []
 
-        # Pre-cache default mode prefix and warm up CUDA kernels on 1 dummy 200ms silence tick
+        # Prime both prefill and cached decoding. On H100 the first cached steps at 256 and
+        # 1024 tokens can block the audio loop for over a second. Only the warmup sees padding.
         dummy = np.zeros(3200, dtype=np.float32)
-        state = self._new_state()
-        self._step_tick_sync(state, dummy)
+        for boundary in (0, 256, 1024):
+            state = self._new_state()
+            state["is_preset"] = True
+            prefix = state["pending_tokens"]
+            # The second step reaches the boundary after two audio blocks and one wait.
+            padding = max(0, boundary - len(prefix) - 2 * self.audio_tokens_per_tick - 1)
+            prefix.extend([self.wait_id] * padding)
+            for _ in range(3):
+                self._step_tick_sync(state, dummy, max_new_tokens=2)
+                state["pending_tokens"] = [self.wait_id]
         print(f"[demo] Model ({MODEL_TAG}) + CUDA warmup ready in {time.monotonic() - t0:.1f}s", flush=True)
 
     def _get_prefix_ids(self, system_prompt: str, tool_declarations: list[str] | None) -> list[int]:
@@ -882,9 +936,7 @@ class VoiceStreamServer:
             self._prefix_cache[key] = cached
         return cached
 
-    def _new_state(
-        self, *, preset_id: str | None = None, system_prompt: str | None = None
-    ) -> dict[str, Any]:
+    def _new_state(self, *, preset_id: str | None = None, system_prompt: str | None = None) -> dict[str, Any]:
         sys_prompt = DEFAULT_SYSTEM_PROMPT if system_prompt is None else system_prompt
         tool_decls = list(self.default_tool_declarations)
         if preset_id and preset_id in PRESET_EXAMPLES:
@@ -900,17 +952,14 @@ class VoiceStreamServer:
             "prefix_ids": prefix_ids,
             "past_kv": None,
             "pending_tokens": list(prefix_ids),
-            "pending_bg": [],
-            "delegate_history": [],
-            "session_gen": time.monotonic_ns(),
+            "mic_chunks": deque(maxlen=225),
+            "mic_stats": deque(maxlen=225),
             "tick_count": 0,
         }
 
     def _step_tick_sync(self, state: dict[str, Any], pcm_f32: Any, max_new_tokens: int = 128) -> dict[str, Any]:
         import numpy as np
         import torch
-
-        from halo.data.audio_stream_rewards import parse_stream_actions
 
         t0 = time.monotonic()
         device = "cuda:0"
@@ -919,25 +968,12 @@ class VoiceStreamServer:
         tick_rms = float(np.sqrt(np.mean(np.square(pcm_f32))))
         tick_peak = float(np.max(np.abs(pcm_f32)))
 
-        # Keep continuous 120s context (600 ticks) before resetting KV-cache
-        if state["tick_count"] >= 600:
-            state["past_kv"] = None
-            state["pending_tokens"] = list(state["prefix_ids"])
-            state["tick_count"] = 0
-
         fe_out = fe([pcm_f32], sampling_rate=16_000, return_tensors="pt")
         input_features = fe_out["input_features"].to(device, dtype=torch.bfloat16)
         input_features_mask = fe_out["input_features_mask"].to(device)
 
         step_ids = list(state["pending_tokens"]) + [self.audio_token_id] * self.audio_tokens_per_tick
         state["pending_tokens"] = []
-
-        if state["pending_bg"]:
-            n_bg = len(state["pending_bg"])
-            bg_batch = state["pending_bg"][:n_bg]
-            del state["pending_bg"][:n_bg]
-            bg_text = "\n" + "\n".join(bg_batch) + "\n"
-            step_ids.extend(tok.encode(bg_text, add_special_tokens=False))
 
         kwargs: dict[str, Any] = {
             "input_ids": torch.tensor([step_ids], dtype=torch.long, device=device),
@@ -961,23 +997,21 @@ class VoiceStreamServer:
             probs = {"wait": round(probs3[0], 4), "say": round(probs3[1], 4), "call": round(probs3[2], 4)}
 
             if not state.get("is_preset"):
-                self.last_mic_chunks.append(pcm_f32.copy())
-                self.last_mic_stats.append((state["tick_count"], tick_rms, tick_peak, probs["say"]))
-                if len(self.last_mic_chunks) > 225:
-                    self.last_mic_chunks.pop(0)
-                    self.last_mic_stats.pop(0)
+                state["mic_chunks"].append(pcm_f32.copy())
+                state["mic_stats"].append((state["tick_count"], tick_rms, tick_peak, probs["say"]))
                 if state["tick_count"] % 5 == 0 or probs["say"] > 0.05 or next_tok != self.wait_id:
                     print(
-                        f"[mic t={state['tick_count']*0.2:4.1f}s] rms={tick_rms:.4f} peak={tick_peak:.3f} "
+                        f"[mic t={state['tick_count'] * 0.2:4.1f}s] rms={tick_rms:.4f} peak={tick_peak:.3f} "
                         f"p_wait={probs['wait']:.3f} p_say={probs['say']:.3f} p_call={probs['call']:.3f}",
                         flush=True,
                     )
 
-            if next_tok == self.wait_id:
+            if next_tok not in (self.say_id, self.call_id):
                 state["pending_tokens"] = [self.wait_id]
                 return {
                     "type": "tick",
                     "kind": "wait",
+                    "invalid": next_tok != self.wait_id,
                     "tick_count": state["tick_count"],
                     "latency_ms": round((time.monotonic() - t0) * 1000, 1),
                     "rms": round(tick_rms, 5),
@@ -1013,57 +1047,70 @@ class VoiceStreamServer:
             state["pending_tokens"] = [stop_tok] if stop_tok is not None else [gen_ids[-1], self.nl_id]
 
         raw_text = tok.decode(gen_ids, skip_special_tokens=False)
-        parsed = parse_stream_actions(
-            raw_text, tick=state["tick_count"] - 1, wait_token=WAIT_TOKEN, say_token=SAY_TOKEN
-        )
-        latency_ms = round((time.monotonic() - t0) * 1000, 1)
-
-        tool_items = [p for p in parsed if p.kind == "tool"]
-        if tool_items:
-            first_tool = tool_items[0]
-            disp = "; ".join(f"{t.tool_name}({dict(t.tool_args)})" for t in tool_items)
-            return {
-                "type": "tick",
-                "kind": "tool",
-                "tool_name": first_tool.tool_name,
-                "tool_args": dict(first_tool.tool_args),
-                "display": disp,
-                "raw_text": raw_text,
-                "tick_count": state["tick_count"],
-                "latency_ms": latency_ms,
-                "rms": round(tick_rms, 5),
-                "probs": probs,
-            }
-
-        say_items = [p for p in parsed if p.kind == "say"]
-        clean_say = say_items[0].text if say_items else raw_text.removeprefix(SAY_TOKEN).strip()
+        action = decode_action(raw_text) if stop_tok is not None else {"kind": "wait", "invalid": True}
         return {
             "type": "tick",
-            "kind": "say",
-            "text": clean_say,
-            "raw_text": raw_text,
+            **action,
             "tick_count": state["tick_count"],
-            "latency_ms": latency_ms,
+            "latency_ms": round((time.monotonic() - t0) * 1000, 1),
             "rms": round(tick_rms, 5),
             "probs": probs,
         }
 
-    def _diagnose_last_sync(self) -> dict[str, Any]:
+    def _delivery_tokens(self, text: str) -> list[int]:
+        """Replace this idle tick with the receipt and the exact words shown to the user."""
+        from competition.audio_sft.gemma_tool_parser import format_gemma_tool_response
+
+        tok = self.processor.tokenizer
+        receipt = format_gemma_tool_response("delegate", {"result": text})
+        return [
+            *tok.encode(f"\n{receipt}\n", add_special_tokens=False),
+            self.say_id,
+            *tok.encode(text, add_special_tokens=False),
+            self.nl_id,
+        ]
+
+    def _finish_tick(self, state: dict[str, Any], session: VoiceSession, tick: dict[str, Any]) -> None:
+        """Keep pending requests and recent delivered turns across the two-minute KV rollover."""
+        from competition.audio_sft.gemma_tool_parser import format_gemma_tool_call
+
+        if state["tick_count"] % 600:
+            if "delivery" in tick:
+                state["pending_tokens"] = self._delivery_tokens(tick["delivery"]["text"])
+            return
+        tok = self.processor.tokenizer
+        state["past_kv"] = None
+        tokens = list(state["prefix_ids"])
+        for query, reply in session.history:
+            call = format_gemma_tool_call("delegate", {"query": query})
+            tokens.extend(tok.encode(call + "\n", add_special_tokens=False))
+            tokens.extend(self._delivery_tokens(reply))
+        for request in session.pending.values():
+            call = format_gemma_tool_call("delegate", {"query": request.query})
+            tokens.extend(tok.encode(call + "\n", add_special_tokens=False))
+        if tick["kind"] == "say":
+            tokens.extend([self.say_id, *tok.encode(tick["text"], add_special_tokens=False), self.nl_id])
+        state["pending_tokens"] = tokens
+
+    def _diagnose_last_sync(self, state: dict[str, Any]) -> dict[str, Any]:
         import numpy as np
         import torch
 
-        if not self.last_mic_chunks:
+        if not state["mic_chunks"]:
             return {"error": "No mic audio captured yet"}
-        pcm = np.concatenate(self.last_mic_chunks).astype(np.float32)
-        rms_vals = [x[1] for x in self.last_mic_stats]
-        peak_vals = [x[2] for x in self.last_mic_stats]
-        psay_vals = [x[3] for x in self.last_mic_stats]
+        pcm = np.concatenate(state["mic_chunks"]).astype(np.float32)
+        rms_vals = [x[1] for x in state["mic_stats"]]
+        peak_vals = [x[2] for x in state["mic_stats"]]
+        psay_vals = [x[3] for x in state["mic_stats"]]
         msgs = [
             {
                 "role": "user",
                 "content": [
                     {"type": "audio", "audio": pcm},
-                    {"type": "text", "text": "Transcribe verbatim what you hear in this audio, including noise or silence."},
+                    {
+                        "type": "text",
+                        "text": "Transcribe verbatim what you hear in this audio, including noise or silence.",
+                    },
                 ],
             }
         ]
@@ -1090,7 +1137,7 @@ class VoiceStreamServer:
         from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
         from fastapi.responses import FileResponse, HTMLResponse
 
-        from competition.audio_sft.gemma_tool_parser import format_gemma_tool_response
+        from competition.audio_sft.voice_activity import new_detector
 
         api = FastAPI(title="Halo Gemma-4 12B Voice Stream Demo (v14-sft)")
 
@@ -1118,30 +1165,6 @@ class VoiceStreamServer:
                 raise HTTPException(status_code=404, detail="Example WAV not found")
             return FileResponse(item["wav_path"], media_type="audio/wav")
 
-        @api.get("/debug/last_audio.wav")
-        async def debug_last_audio():
-            import io
-            import wave
-
-            from fastapi.responses import Response
-
-            if not self.last_mic_chunks:
-                raise HTTPException(status_code=404, detail="No mic audio yet")
-            pcm = np.concatenate(self.last_mic_chunks)
-            i16 = np.clip(pcm * 32767.0, -32768, 32767).astype(np.int16)
-            buf = io.BytesIO()
-            with wave.open(buf, "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(16000)
-                wf.writeframes(i16.tobytes())
-            return Response(content=buf.getvalue(), media_type="audio/wav")
-
-        @api.get("/debug/diagnose_last")
-        async def debug_diagnose_last() -> dict[str, Any]:
-            async with self.gpu_lock:
-                return await asyncio.to_thread(self._diagnose_last_sync)
-
         @api.get("/health")
         async def health() -> dict[str, Any]:
             return {
@@ -1161,92 +1184,93 @@ class VoiceStreamServer:
         async def ws_endpoint(ws: WebSocket) -> None:
             await ws.accept()
             state = self._new_state()
-            ws_send_lock = asyncio.Lock()
-            bg_tasks: set[asyncio.Task[Any]] = set()
-            ws_alive = True
+            session = VoiceSession(_run_delegate)
+            speech_in_tick = new_detector()
+            inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=50)
 
-            async def _safe_send(payload_dict: dict[str, Any]) -> None:
-                if not ws_alive:
-                    return
-                async with ws_send_lock:
-                    if ws_alive:
-                        with contextlib.suppress(Exception):
-                            await ws.send_json(payload_dict)
+            async def receive() -> None:
+                # If generation stalls, queued audio and controls take priority over delivery.
+                try:
+                    while True:
+                        message = await ws.receive()
+                        if message["type"] == "websocket.disconnect":
+                            break
+                        await inbox.put(message)
+                finally:
+                    # If full, the consumer sees reader.done() on its next dequeue. Never block shutdown.
+                    if inbox.empty():
+                        inbox.put_nowait({"type": "websocket.disconnect"})
 
-            def _spawn_delegate(query: str, target_state: dict[str, Any]) -> None:
-                gen = target_state["session_gen"]
-                hist_snapshot = list(target_state["delegate_history"])
-
-                async def _worker() -> None:
-                    answer = await asyncio.to_thread(_run_delegate_llm_sync, query, hist_snapshot)
-                    if not ws_alive or state.get("session_gen") != gen:
-                        return
-                    async with self.gpu_lock:
-                        if not ws_alive or state.get("session_gen") != gen:
-                            return
-                        target_state["delegate_history"].append((query, answer))
-                        target_state["pending_bg"].append(format_gemma_tool_response("delegate", {"result": answer}))
-                    await _safe_send({"type": "tool_queued", "request_id": "delegate", "result": answer})
-
-                task = asyncio.create_task(_worker())
-                bg_tasks.add(task)
-                task.add_done_callback(bg_tasks.discard)
-
+            reader = asyncio.create_task(receive())
             try:
                 while True:
-                    msg = await ws.receive()
-                    if msg["type"] == "websocket.disconnect":
+                    msg = await inbox.get()
+                    if msg["type"] == "websocket.disconnect" or reader.done():
                         break
                     if msg.get("text") is not None:
                         payload = json.loads(msg["text"])
                         ptype = payload.get("type")
-                        if ptype == "reset":
-                            state = self._new_state(system_prompt=state.get("system_prompt"))
-                            await _safe_send({"type": "reset_ok"})
-                        elif ptype == "configure":
-                            preset_id = payload.get("preset_id")
-                            custom_sp = payload.get("system_prompt")
-                            if not preset_id:
-                                self.last_mic_chunks.clear()
-                                self.last_mic_stats.clear()
-                            state = self._new_state(
-                                preset_id=preset_id,
-                                system_prompt=str(custom_sp) if custom_sp is not None else None,
+                        if ptype in ("reset", "configure"):
+                            session.reset()
+                            speech_in_tick = new_detector()
+                            if ptype == "reset":
+                                state = self._new_state(system_prompt=state["system_prompt"])
+                                await ws.send_json({"type": "reset_ok"})
+                            else:
+                                session.hold = payload.get("hold") is True
+                                state = self._new_state(
+                                    preset_id=payload.get("preset_id"),
+                                    system_prompt=payload.get("system_prompt"),
+                                )
+                                await ws.send_json({"type": "configured", "system_prompt": state["system_prompt"]})
+                        elif ptype == "playback":
+                            session.playing = payload.get("active") is True
+                        elif ptype == "hold":
+                            session.hold = payload.get("active") is True
+                        elif ptype in ("cancel", "inject_tool_response"):
+                            request_id = str(payload.get("request_id", ""))
+                            if ptype == "cancel":
+                                ok = session.cancel(request_id)
+                            else:
+                                ok = session.inject(request_id, payload.get("result"))
+                            await ws.send_json(
+                                {
+                                    "type": "request_status",
+                                    "request_id": request_id,
+                                    "action": ptype,
+                                    "ok": ok,
+                                    "pending": list(session.pending),
+                                }
                             )
-                            await _safe_send({"type": "configured", "system_prompt": state["system_prompt"]})
-                        elif ptype == "inject_raw_tool_response":
-                            raw_resp = str(payload.get("raw_response", "")).strip()
-                            disp = str(payload.get("display", raw_resp)).strip()
-                            if raw_resp:
-                                state["pending_bg"].append(raw_resp)
-                                await _safe_send({"type": "tool_queued", "request_id": "native", "result": disp})
-                        elif ptype == "inject_tool_response":
-                            req_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("request_id", "delegate"))) or "delegate"
-                            res_text = str(payload.get("result", "")).replace("<", "").replace("\n", " ").strip()
-                            if res_text:
-                                state["pending_bg"].append(format_gemma_tool_response("delegate", {"result": res_text}))
-                                await _safe_send({"type": "tool_queued", "request_id": req_id, "result": res_text})
+                        elif ptype == "play_recording":
+                            frames = state["mic_chunks"]
+                            pcm = np.concatenate(frames) if frames else np.empty(0)
+                            await ws.send_bytes((pcm * 32768).astype("<i2").tobytes())
+                        elif ptype == "diagnose":
+                            async with self.gpu_lock:
+                                result = await asyncio.to_thread(self._diagnose_last_sync, state)
+                            await ws.send_json({"type": "diagnosis", "result": result})
+                        else:
+                            await ws.send_json({"type": "error", "message": "Unsupported control."})
                         continue
-                    raw_bytes = msg.get("bytes")
-                    if not raw_bytes:
+                    raw = msg.get("bytes") or b""
+                    try:
+                        speech = speech_in_tick(raw)
+                    except ValueError as exc:
+                        await ws.send_json({"type": "error", "message": str(exc)})
                         continue
-                    pcm = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-                    if pcm.shape[0] < 3200:
-                        pcm = np.pad(pcm, (0, 3200 - pcm.shape[0]))
-                    elif pcm.shape[0] > 3200:
-                        pcm = pcm[:3200]
+                    pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
                     async with self.gpu_lock:
                         resp = await asyncio.to_thread(self._step_tick_sync, state, pcm)
-                    await _safe_send(resp)
-                    if resp.get("kind") == "tool" and resp.get("tool_name") == "delegate":
-                        q = str((resp.get("tool_args") or {}).get("query", "")).strip()
-                        if q:
-                            _spawn_delegate(q, state)
+                    session.finish_tick(resp, speech=speech, caught_up=inbox.empty())
+                    self._finish_tick(state, session, resp)
+                    await ws.send_json(resp)
             except WebSocketDisconnect:
                 pass
             finally:
-                ws_alive = False
-                for task in list(bg_tasks):
-                    task.cancel()
+                reader.cancel()
+                await session.close()
+                with contextlib.suppress(asyncio.CancelledError, WebSocketDisconnect):
+                    await reader
 
         return api

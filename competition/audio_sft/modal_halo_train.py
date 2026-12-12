@@ -13,7 +13,14 @@ from typing import Any
 
 import modal
 
-from competition.audio_sft.modal_stream_v3 import MODEL_ID, data_volume, halo_image, hf_volume
+from competition.audio_sft.modal_stream_v3 import (
+    MODEL_ID,
+    data_volume,
+    halo_image,
+    hf_volume,
+    mount_source,
+    voice_image,
+)
 from competition.audio_sft.modal_stream_v6 import OUT, SPACE_ID, _metadata, _prepare, _secrets
 from competition.audio_sft.stream_compiler import GEMMA4_REVISION
 
@@ -40,6 +47,8 @@ V13_WARMUP_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v13-warmup.yaml
 V13_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v13-sft.yaml"
 V14_WARMUP_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v14-warmup.yaml"
 V14_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v14-sft.yaml"
+V15_WARMUP_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v15-warmup.yaml"
+V15_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v15-sft.yaml"
 PLAIN_ANCHORS_PATH = "/mnt/data/halo_audio_v4/plain_general_anchors.jsonl"
 
 app = modal.App("halo-audio-native")
@@ -64,6 +73,8 @@ def verify_cpu() -> dict[str, Any]:
             "pytest",
             "-q",
             "tests/cpu/data/test_audio_stream_collator.py",
+            "tests/cpu/data/test_voice_session.py",
+            "tests/cpu/data/test_audio_stream_v15.py",
             "tests/cpu/data/test_eval_v12_scorer.py",
             "tests/cpu/grpo/test_audio_stream_grpo.py",
             "tests/cpu/trainers/test_loss_kwargs_contract.py",
@@ -96,6 +107,8 @@ def verify_cpu() -> dict[str, Any]:
                 "    'examples/sft/gemma4/gemma4-12b-audio-stream-v12-v2-sft.yaml',\n"
                 "    'examples/sft/gemma4/gemma4-12b-audio-stream-v13-warmup.yaml',\n"
                 "    'examples/sft/gemma4/gemma4-12b-audio-stream-v13-sft.yaml',\n"
+                f"    '{V14_WARMUP_CONFIG}', '{V14_SFT_CONFIG}',\n"
+                f"    '{V15_WARMUP_CONFIG}', '{V15_SFT_CONFIG}',\n"
                 "):\n"
                 "    sys.argv = ['sft.py', cfg, '--use_cpu=true', '--bf16=false']\n"
                 "    p = HaloArgumentParser((SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments))\n"
@@ -113,7 +126,7 @@ def verify_cpu() -> dict[str, Any]:
                 "    sys.argv = ['audio_stream_grpo.py', cfg, '--use_cpu=true', '--bf16=false']\n"
                 "    p = HaloArgumentParser((AudioStreamGRPOScriptArguments, SFTConfig, ModelArguments, ParallelismArguments))\n"
                 "    p.parse_dict(p.load_values())\n"
-                "print('Strict Halo YAML parse OK for all 8 Gemma 4 audio-stream configs!')\n"
+                "print('Parsed the Gemma 4 audio stream configs.')\n"
             ),
         ]
     )
@@ -687,7 +700,6 @@ def train_v10_grpo(
     return {"status": "ok", "output_dir": output_dir, "wall_s": round(time.time() - t0, 1)}
 
 
-
 @app.function(
     image=halo_image,
     gpu="H100",
@@ -718,7 +730,6 @@ def train_v10b_sft(
     return {"status": "ok", "output_dir": output_dir, "wall_s": round(time.time() - t0, 1)}
 
 
-
 @app.function(
     image=halo_image,
     gpu="H100",
@@ -747,7 +758,6 @@ def train_v10b_grpo(
     _run_cmd(cmd)
     data_volume.commit()
     return {"status": "ok", "output_dir": output_dir, "wall_s": round(time.time() - t0, 1)}
-
 
 
 @app.function(
@@ -794,7 +804,6 @@ def train_v11_small_sft(
     return {"status": "ok", "warmup_dir": warmup_dir, "output_dir": output_dir, "wall_s": round(time.time() - t0, 1)}
 
 
-
 @app.function(
     image=halo_image,
     gpu="H100",
@@ -837,7 +846,6 @@ def train_v11_sft(
     _run_cmd(cmd)
     data_volume.commit()
     return {"status": "ok", "warmup_dir": warmup_dir, "output_dir": output_dir, "wall_s": round(time.time() - t0, 1)}
-
 
 
 @app.function(
@@ -1046,6 +1054,75 @@ def train_v14_sft(
     return {"status": "ok", "warmup_dir": warmup_dir, "output_dir": output_dir, "wall_s": round(time.time() - t0, 1)}
 
 
+@app.function(image=mount_source(voice_image), cpu=2, memory=8192, volumes={"/mnt/data": data_volume}, timeout=1800)
+def prepare_v15() -> dict[str, Any]:
+    """Build the reviewed training set without allocating a GPU."""
+    from competition.audio_sft.build_dataset_v15 import build_v15
+    from competition.audio_sft.voice_activity import new_detector
+
+    counts = build_v15(new_detector=new_detector)
+    data_volume.commit()
+    return counts
+
+
+@app.function(
+    image=halo_image,
+    gpu=["H100", "H200"],
+    memory=65536,
+    volumes={"/mnt/hf": hf_volume, "/mnt/data": data_volume},
+    secrets=[hf_secret],
+    timeout=14400,
+)
+def train_v15_sft(max_steps: int = -1, resume_warmup: bool = False) -> dict[str, Any]:
+    """Keep short checks ephemeral and never overwrite either stage of a full run."""
+    from tempfile import TemporaryDirectory
+
+    import yaml
+
+    from competition.audio_sft.build_dataset_v15 import V15, verify_v15
+
+    if max_steps < -1 or max_steps == 0 or (resume_warmup and max_steps > 0):
+        raise ValueError("Use -1 for a full run or a positive number for a fresh temporary check.")
+    verify_v15()
+    configs = [V15_WARMUP_CONFIG, V15_SFT_CONFIG]
+    warm, sft = [yaml.safe_load((Path("/workspace") / f).read_text(encoding="utf-8")) for f in configs]
+    warmup, output = Path(warm["output_dir"]), Path(sft["output_dir"])
+    if not (warmup.parent == output.parent == V15 / "checkpoints" and warmup != output):
+        raise ValueError("Expected separate v15 checkpoints")
+    datasets = [str(V15 / name) for name in ("train_sft.jsonl", "plain_general_anchors.jsonl")]
+    if Path(sft["audio_stream_base_adapter_path"]) != warmup or not warm["dataset"] == sft["dataset"] == datasets:
+        raise ValueError("The v15 stages must share a dataset and warmup")
+    Path("/tmp/hf_datasets").mkdir(parents=True, exist_ok=True)
+    Path("/tmp/halo_tmp").mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir="/tmp/halo_tmp") as tmp:
+        if max_steps > 0:
+            warmup, output = Path(tmp) / "warmup", Path(tmp) / "sft"
+        if not resume_warmup and warmup.exists():
+            raise FileExistsError(f"Refusing to overwrite {warmup}")
+        if output.exists():
+            raise FileExistsError(f"Refusing to overwrite {output}")
+        for config, target in zip(configs, (warmup, output), strict=True):
+            if config == V15_WARMUP_CONFIG and resume_warmup:
+                continue
+            cmd = ["python", "scripts/training/sft.py", config, f"--output_dir={target}"]
+            if max_steps > 0:
+                cmd.extend([f"--max_steps={max_steps}", f"--save_steps={max_steps}"])
+            if config == V15_SFT_CONFIG:
+                steps = max_steps if max_steps > 0 else warm["max_steps"]
+                adapter = warmup / f"checkpoint-{steps}"
+                for filename in ("adapter_config.json", "adapter_model.safetensors", "trainer_state.json"):
+                    if not (adapter / filename).is_file():
+                        raise FileNotFoundError(f"Incomplete v15 warmup at {adapter}, missing {filename}")
+                state = json.loads((adapter / "trainer_state.json").read_text(encoding="utf-8"))
+                if state["global_step"] != steps or state["max_steps"] != steps:
+                    raise ValueError(f"Expected a completed {steps}-step warmup at {adapter}")
+                cmd.append(f"--audio_stream_base_adapter_path={adapter}")
+            _run_cmd(cmd)
+            if max_steps <= 0:
+                data_volume.commit()
+    return {"status": "ok", "configs": configs, "ephemeral": max_steps > 0}
+
+
 @app.local_entrypoint()
 def main(
     action: str = "verify",
@@ -1060,6 +1137,7 @@ def main(
     report_to: str = "none",
     overwrite_output_dir: bool = False,
     smoke: bool = False,
+    resume_warmup: bool = False,
 ) -> None:
     if action == "verify":
         print(verify_cpu.remote(), flush=True)
@@ -1116,6 +1194,12 @@ def main(
         if output_dir:
             kw_13["output_dir"] = output_dir
         print(train_v13_sft.remote(**kw_13), flush=True)
+    elif action == "prepare_v15":
+        print(prepare_v15.remote(), flush=True)
+    elif action == "v15_sft":
+        if output_dir or base_adapter_path or overwrite_output_dir or (resume_warmup and (smoke or max_steps > 0)):
+            raise ValueError("v15_sft uses fixed checkpoint paths. Short checks always use a fresh temporary warmup.")
+        print(train_v15_sft.remote(max_steps=2 if smoke else max_steps, resume_warmup=resume_warmup), flush=True)
     elif action == "v14_sft":
         kw_14: dict[str, Any] = {"max_steps": max_steps}
         if output_dir:
