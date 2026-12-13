@@ -335,7 +335,7 @@ def build_v18_human(
         path = d / f"{clip_id}.wav"
         sf.write(str(path), np.clip(pcm, -0.99, 0.99).astype(np.float32), SAMPLE_RATE, subtype="PCM_16")
         dur = round(len(pcm) / SAMPLE_RATE, 2)
-        return str(path), dur, int(math.ceil(len(pcm) / 3200))
+        return str(path), dur, int(len(pcm))
 
     def _maybe_history(idx: int) -> list[dict[str, str]]:
         return SAMPLE_HISTORIES[idx % len(SAMPLE_HISTORIES)] if (idx % 4 == 0) else []
@@ -830,6 +830,42 @@ def build_v18_human(
     return summary
 
 
+@app.function(
+    image=v18_image,
+    cpu=2,
+    memory=4096,
+    volumes={"/mnt/data": data_volume},
+    timeout=300,
+)
+def repair_v18_nframes() -> dict[str, Any]:
+    """Repair n_frames in train_sft.jsonl from exact WAV sample counts and verify zero tick collisions."""
+    import wave
+
+    data_volume.reload()
+    p = OUT_ROOT / "train_sft.jsonl"
+    rows = [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+    fixed = 0
+    for r in rows:
+        with wave.open(r["wav_path"], "rb") as wf:
+            nf = int(wf.getnframes())
+        if r.get("n_frames") != nf:
+            r["n_frames"] = nf
+            r["duration_s"] = round(nf / SAMPLE_RATE, 2)
+            fixed += 1
+        n_ticks = math.ceil(nf / 3200)
+        seen_ticks: set[int] = set()
+        for ev in r.get("events", []):
+            t_idx = min(max(0, math.ceil(float(ev["t"]) * 1000 / 200 - 1e-9) - 1), n_ticks - 1)
+            assert t_idx not in seen_ticks, f"Tick collision in {r['clip_id']} on tick {t_idx}"
+            seen_ticks.add(t_idx)
+    p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+    data_volume.commit()
+    return {"total": len(rows), "fixed": fixed}
+
+
 @app.local_entrypoint()
-def main() -> None:
-    print(json.dumps(build_v18_human.remote(), indent=2, ensure_ascii=False))
+def main(repair_only: bool = False) -> None:
+    if repair_only:
+        print(json.dumps(repair_v18_nframes.remote(), indent=2))
+    else:
+        print(json.dumps(build_v18_human.remote(), indent=2, ensure_ascii=False))
