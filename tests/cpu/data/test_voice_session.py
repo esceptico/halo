@@ -427,7 +427,7 @@ def test_delegate_openai_uses_responses_web_search_and_falls_back(monkeypatch):
     assert reply == "Tokyo is 18 degrees and partly cloudy today."
     assert len(recorded) == 1
     assert recorded[0]["url"] == "https://api.openai.com/v1/responses"
-    assert recorded[0]["json"]["model"] == "gpt-4.1-mini"
+    assert recorded[0]["json"]["model"] == "gpt-6-luna"
     assert recorded[0]["json"]["tools"] == [{"type": "web_search_preview"}]
 
     # 2. If Responses API fails, falls back cleanly to OpenAI chat completions.

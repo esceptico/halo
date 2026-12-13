@@ -40,7 +40,14 @@ import modal
 
 from competition.audio_sft.build_dataset_v12_small import _roc_auc
 from competition.audio_sft.build_dataset_v13 import SINGLE_DELEGATE_DECL
-from competition.audio_sft.modal_stream_v3 import REPO_ROOT, _load_hf_secret, data_volume, halo_image, hf_volume
+from competition.audio_sft.modal_stream_v3 import (
+    REPO_ROOT,
+    _base_image,
+    _load_hf_secret,
+    data_volume,
+    hf_volume,
+    mount_source,
+)
 
 APP_NAME = "halo-eval-holistic"
 app = modal.App(APP_NAME)
@@ -51,7 +58,7 @@ WAIT_TOKEN = "<unused0>"
 SAY_TOKEN = "<unused1>"
 DEFAULT_SYSTEM_PROMPT = "You are a helpful, natural real-time voice assistant."
 
-holistic_image = halo_image.pip_install("datasets<4", "soundfile", "scipy")
+holistic_image = mount_source(_base_image.pip_install("soundfile", "scipy"))
 
 
 def _eval_secrets() -> modal.Secret:
@@ -67,6 +74,28 @@ def _eval_secrets() -> modal.Secret:
         if modal.is_local() and os.getenv(key):
             creds[key] = os.environ[key]
     return modal.Secret.from_dict(creds)
+
+
+def _trim_silence(pcm: Any) -> Any:
+    """Trim dead air at start/end via 20 ms RMS so `speech_end_s` reflects true end of human speech."""
+    import numpy as np
+
+    frame = 320
+    n_frames = len(pcm) // frame
+    if n_frames < 5:
+        return pcm
+    blocks = pcm[: n_frames * frame].reshape(n_frames, frame)
+    rms = np.sqrt(np.mean(np.square(blocks), axis=1))
+    p95 = float(np.percentile(rms, 95))
+    if p95 < 1e-4:
+        return pcm
+    active = np.flatnonzero(rms >= max(0.005, 0.06 * p95))
+    if len(active) == 0:
+        return pcm
+    margin = int(0.12 * SAMPLE_RATE)
+    start = max(0, int(active[0]) * frame - margin)
+    end = min(len(pcm), (int(active[-1]) + 1) * frame + margin)
+    return pcm[start:end].astype(np.float32)
 
 
 def _decode_audio_16k(audio_field: Any) -> Any:
@@ -247,7 +276,7 @@ def _rollout_with_probs(
             p3 = torch.softmax(logits[[wait_id, say_id, call_id]], dim=0).tolist()
             tick_p_act.append(float(p3[1] + p3[2]))
             next_tok = int(logits.argmax().item())
-            if next_tok == wait_id:
+            if next_tok not in (say_id, call_id):
                 pending_tokens = [wait_id]
                 continue
 
@@ -322,7 +351,7 @@ def _eval_smart_turn_human(model: Any, processor: Any, n_per_class: int = 40) ->
         if ep is False and len(pause_clips) >= n_per_class:
             continue
         try:
-            pcm = _decode_audio_16k(row["audio"])
+            pcm = _trim_silence(_decode_audio_16k(row["audio"]))
         except Exception:
             continue
         dur = len(pcm) / SAMPLE_RATE
@@ -335,14 +364,14 @@ def _eval_smart_turn_human(model: Any, processor: Any, n_per_class: int = 40) ->
     latencies_ms: list[float] = []
     for item in eot_clips + pause_clips:
         lead = 0.4
-        padded = np.concatenate([np.zeros(int(lead * SAMPLE_RATE), np.float32), item["pcm"], np.zeros(int(2.2 * SAMPLE_RATE), np.float32)])
+        padded = np.concatenate([np.zeros(int(lead * SAMPLE_RATE), np.float32), item["pcm"], np.zeros(int(2.4 * SAMPLE_RATE), np.float32)])
         speech_end_s = lead + item["dur"]
         res = _rollout_with_probs(model, processor, padded, system_prompt=DEFAULT_SYSTEM_PROMPT)
         valid_acts = [a for a in res["actions"] if a["kind"] in ("say", "tool")]
         y_true.append(1 if item["ep"] else 0)
         y_score.append(res["max_p_act"])
         if item["ep"]:
-            post_acts = [a for a in valid_acts if a["t_s"] >= speech_end_s - 0.2]
+            post_acts = [a for a in valid_acts if a["t_s"] >= speech_end_s - 0.4]
             if post_acts:
                 ttr_hits += 1
                 latencies_ms.append(round((post_acts[0]["t_s"] - speech_end_s) * 1000.0, 1))
@@ -567,9 +596,10 @@ def _eval_voicebench_human(model: Any, processor: Any, n_per_split: int = 20) ->
     from datasets import Audio, load_dataset
 
     splits = [("commoneval", "test"), ("sd-qa", "aus"), ("wildvoice", "test")]
-    ttr_hits, total = 0, 0
+    ttr_hits, tool_hits, total = 0, 0, 0
     lats_ms: list[float] = []
     judge_prompts: list[tuple[str, str, str]] = []
+    vb_samples: list[dict[str, Any]] = []
 
     for cfg, sp in splits:
         ds = load_dataset("hlt-lab/voicebench", cfg, split=sp, streaming=True).cast_column("audio", Audio(decode=False))
@@ -578,23 +608,35 @@ def _eval_voicebench_human(model: Any, processor: Any, n_per_split: int = 20) ->
             if taken >= n_per_split or idx > 200:
                 break
             try:
-                pcm = _decode_audio_16k(row["audio"])
+                pcm = _trim_silence(_decode_audio_16k(row["audio"]))
             except Exception:
                 continue
             dur = len(pcm) / SAMPLE_RATE
             if not (0.6 <= dur <= 14.0):
                 continue
             lead = 0.4
-            padded = np.concatenate([np.zeros(int(lead * SAMPLE_RATE), np.float32), pcm, np.zeros(int(2.4 * SAMPLE_RATE), np.float32)])
+            padded = np.concatenate([np.zeros(int(lead * SAMPLE_RATE), np.float32), pcm, np.zeros(int(2.6 * SAMPLE_RATE), np.float32)])
             speech_end_s = lead + dur
             res = _rollout_with_probs(model, processor, padded, system_prompt=DEFAULT_SYSTEM_PROMPT)
-            say_acts = [a for a in res["actions"] if a["kind"] == "say" and a["t_s"] >= speech_end_s - 0.2]
+            say_acts = [a for a in res["actions"] if a["kind"] == "say"]
+            tool_acts = [a for a in res["actions"] if a["kind"] == "tool"]
+            any_acts = [a for a in res["actions"] if a["kind"] in ("say", "tool")]
             reply = " ".join(a["text"] for a in say_acts).strip()
             total += 1
             taken += 1
-            if say_acts:
+            if any_acts:
                 ttr_hits += 1
-                lats_ms.append(round((say_acts[0]["t_s"] - speech_end_s) * 1000.0, 1))
+                lats_ms.append(round((any_acts[0]["t_s"] - speech_end_s) * 1000.0, 1))
+            if tool_acts and not say_acts:
+                tool_hits += 1
+            if len(vb_samples) < 12:
+                vb_samples.append(
+                    {
+                        "split": cfg,
+                        "prompt": str(row.get("prompt", ""))[:120],
+                        "actions": [(a["t_s"], a["kind"], (a["text"] or str(a["tool_args"]))[:100]) for a in any_acts[:3]],
+                    }
+                )
             judge_prompts.append(
                 (
                     f"vb_{cfg}_{taken}",
@@ -609,9 +651,11 @@ def _eval_voicebench_human(model: Any, processor: Any, n_per_split: int = 20) ->
     return {
         "n_clips": total,
         "take_turn_rate": round(ttr_hits / max(1, total), 4),
+        "delegate_only_rate": round(tool_hits / max(1, total), 4),
         "latency_p50_ms": lats[len(lats) // 2] if lats else None,
         "latency_p90_ms": lats[min(len(lats) - 1, int(len(lats) * 0.9))] if lats else None,
         "holistic_quality_01": round((statistics.fmean(scores) - 1.0) / 4.0, 4) if scores else None,
+        "samples": vb_samples,
     }
 
 

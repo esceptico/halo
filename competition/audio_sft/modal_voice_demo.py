@@ -42,10 +42,10 @@ from competition.audio_sft.voice_session import (
     decode_action,
 )
 
-MODEL_TAG = "v14_sft_ep2"
+MODEL_TAG = "v17_sft_ep2"
 V10B_ADAPTERS = [
-    "/mnt/data/halo_audio_v14/checkpoints/gemma4-12b-audio-v14-warmup",
-    "/mnt/data/halo_audio_v14/checkpoints/gemma4-12b-audio-v14-sft",
+    "/mnt/data/halo_audio_v17_human/checkpoints/gemma4-12b-audio-v17-warmup",
+    "/mnt/data/halo_audio_v17_human/checkpoints/gemma4-12b-audio-v17-sft",
 ]
 
 DEFAULT_SYSTEM_PROMPT = "You are a helpful, natural real-time voice assistant."
@@ -218,7 +218,7 @@ def _delegate_attempts(
     openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
     openai_key = os.getenv("OPENAI_API_KEY", "").strip()
     if openrouter_key:
-        raw_model = os.getenv("HALO_DELEGATE_MODEL", "openai/gpt-4.1-mini").strip() or "openai/gpt-4.1-mini"
+        raw_model = os.getenv("HALO_DELEGATE_MODEL", "openai/gpt-5.4-mini").strip() or "openai/gpt-5.4-mini"
         base_model = raw_model[:-7] if raw_model.endswith(":online") else raw_model
         url = "https://openrouter.ai/api/v1/chat/completions"
         headers = {"Authorization": f"Bearer {openrouter_key}"}
@@ -247,7 +247,7 @@ def _delegate_attempts(
         ]
         return headers, attempts
     if openai_key:
-        base_model = os.getenv("HALO_DELEGATE_MODEL", "gpt-4.1-mini").strip() or "gpt-4.1-mini"
+        base_model = os.getenv("HALO_DELEGATE_MODEL", "gpt-6-luna").strip() or "gpt-6-luna"
         headers = {"Authorization": f"Bearer {openai_key}"}
         attempts = [
             (
