@@ -27,6 +27,7 @@ Launch (builds dataset ONLY — does NOT train):
 # ruff: noqa: T201, PLC0415
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -34,6 +35,7 @@ import math
 import os
 import random
 import re
+import shutil
 import time
 import urllib.error
 import urllib.request
@@ -171,86 +173,160 @@ SAMPLE_HISTORIES: tuple[list[dict[str, str]], ...] = (
 )
 
 
-def _llm_label_batch(items: list[dict[str, str]], mode: str) -> dict[str, dict[str, str]]:
-    """Generate clean, concise spoken labels from real human transcripts via gpt-6.1-terra (zero future leaks)."""
-    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
-    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-    if openai_key:
-        url = "https://api.openai.com/v1/chat/completions"
-        api_key = openai_key
-        model = os.getenv("HALO_LABEL_MODEL", "gpt-6.1-terra")
-        use_openai_native = True
-    elif openrouter_key:
-        url = "https://openrouter.ai/api/v1/chat/completions"
-        api_key = openrouter_key
-        model = os.getenv("HALO_LABEL_MODEL", "google/gemini-3.8-flash")
-        use_openai_native = False
-    else:
-        return {}
+def _pcm_to_wav_b64(pcm: Any) -> str:
+    """Encode mono 16 kHz float32 PCM into a base64 PCM_16 WAV string for gpt-6.3-astra native audio input."""
+    import numpy as np
+    import soundfile as sf
 
-    if mode == "delegate":
-        sys_msg = (
-            "You label real human voice requests for a voice assistant with one background tool `delegate(query)`. "
-            "Given a JSON list of {id, transcript, domain}, return ONLY a JSON object mapping each id to "
-            '{"query": str, "worker_result": str, "reply": str}. '
-            "Rules: "
-            "1) `query` MUST use ONLY information explicitly spoken in `transcript` — NEVER invent IDs, dates, prices, or future facts. "
-            "2) `worker_result` is a concise realistic 1-sentence plain-text result from the background worker. "
-            "3) `reply` is a concise 1-sentence natural spoken response summarizing `worker_result` (no markdown, no emojis, no `<`)."
+    buf = io.BytesIO()
+    clipped = np.clip(pcm, -0.98, 0.98).astype(np.float32)
+    sf.write(buf, clipped, SAMPLE_RATE, format="WAV", subtype="PCM_16")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _trim_raw_speech(pcm: Any) -> Any:
+    """Trim leading and trailing dead air via 20 ms frame RMS while preserving 120 ms consonant safety margins."""
+    import numpy as np
+
+    frame = 320  # 20 ms at 16 kHz
+    n_frames = len(pcm) // frame
+    if n_frames < 5:
+        return pcm
+    blocks = pcm[: n_frames * frame].reshape(n_frames, frame)
+    rms = np.sqrt(np.mean(np.square(blocks), axis=1))
+    p95 = float(np.percentile(rms, 95))
+    if p95 < 1e-4:
+        return pcm
+    thr = max(0.005, 0.06 * p95)
+    active = np.flatnonzero(rms >= thr)
+    if len(active) == 0:
+        return pcm
+    margin = int(0.12 * SAMPLE_RATE)  # 120 ms safety pad on both sides
+    start = max(0, int(active[0]) * frame - margin)
+    end = min(len(pcm), (int(active[-1]) + 1) * frame + margin)
+    return pcm[start:end].astype(np.float32)
+
+
+def _starts_mid_word(pcm: Any) -> bool:
+    """Detect clips abruptly chopped mid-word at t=0 (e.g. Smart-Turn YouTube slices)."""
+    import numpy as np
+
+    frame = 320
+    n_frames = len(pcm) // frame
+    if n_frames < 10:
+        return True
+    blocks = pcm[: n_frames * frame].reshape(n_frames, frame)
+    rms = np.sqrt(np.mean(np.square(blocks), axis=1))
+    p90 = float(np.percentile(rms, 90))
+    if p90 < 1e-4:
+        return True
+    active = rms[rms >= max(0.005, 0.1 * p90)]
+    if len(active) == 0:
+        return True
+    active_med = float(np.median(active))
+    head_rms = float(np.max(rms[:2]))  # first 40 ms
+    return head_rms > 0.35 * active_med
+
+
+def _astra_label_audio_batch(items: list[dict[str, Any]], mode: str) -> dict[str, dict[str, Any]]:
+    """Have gpt-6.3-astra LISTEN natively to each trimmed real-human WAV and return verified labels."""
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY is required for gpt-6.3-astra native audio labeling.")
+    model = os.getenv("HALO_AUDIO_LABEL_MODEL", "gpt-6.3-astra")
+
+    if mode == "utterance":
+        base_prompt = (
+            "Listen carefully to this real human voice clip for a continuous full-duplex voice assistant with ONE background tool `delegate(query)`.\n"
+            "Decide the right action strictly from WHAT THE HUMAN ACTUALLY SPOKE in the audio:\n"
+            "1) `action`: \"drop\" if the audio is garbled, cut off mid-sentence, unintelligible, nonsense, or asks a vague/pronoun-dependent question that makes no sense without unstated context.\n"
+            "2) `action`: \"delegate\" if the speaker asks for ANY personal/live/real-world lookup or action (emails, calendar, alarms, reminders, weather, live stocks/currency/time, banking/accounts, bookings, news, IoT, music, web lookup):\n"
+            "   - `query`: clean concise query using ONLY facts explicitly spoken in the audio (NEVER invent IDs, dates, or future facts).\n"
+            "   - `worker_result`: realistic, concrete 1-sentence plain-text result from the background worker (NEVER a refusal).\n"
+            "   - `reply`: crisp, natural 1-sentence spoken answer summarizing `worker_result` (<= 22 words, no markdown/emojis/`<`).\n"
+            "3) `action`: \"say\" if the speaker asks a self-contained general-knowledge question, definition, math, or conversational turn that needs NO live/personal lookup:\n"
+            "   - `reply`: factually accurate, natural 1-sentence spoken answer directly addressing what was spoken (<= 22 words, no markdown/emojis/`<`, NEVER a refusal).\n"
+            'Return ONLY JSON: {"action": "delegate"|"say"|"drop", "heard": str, "query": str, "worker_result": str, "reply": str}.'
+        )
+    elif mode == "verify_v15":
+        base_prompt = (
+            "Listen carefully to this voice-assistant training WAV and audit it against its target labels below.\n"
+            "Return `keep: true` ONLY if ALL of these hold:\n"
+            "  1. The audio is completely intelligible and NOT truncated/cut off mid-word or mid-sentence (except intentional user self-interruption/barge-in).\n"
+            "  2. Every `delegate(query)` argument is explicitly justified by what was ACTUALLY spoken (no invented IDs/numbers/words that are garbled or missing from audio).\n"
+            "  3. Every `<say>` reply accurately answers what was spoken (and matches `bg_injections` if present) without guessing missing words.\n"
+            "  4. If `events` is empty (`[]`), staying silent genuinely fits the audio + `system_prompt`.\n"
+            'Return ONLY JSON: {"keep": true|false, "reason": str}.'
         )
     else:
-        sys_msg = (
-            "You label real human voice questions/turns for a voice assistant that replies concisely in speech. "
-            "Given a JSON list of {id, transcript, hint}, return ONLY a JSON object mapping each id to "
-            '{"reply": str}. '
-            "Rules: `reply` is a natural, accurate 1-sentence spoken answer (<= 22 words, no markdown, no emojis, no `<`)."
+        base_prompt = (
+            "Listen carefully to this short human audio clip. We only want clean, genuine mid-thought pauses where a voice assistant should WAIT (stay silent) because the speaker hasn't finished their turn.\n"
+            "Return `keep: true` ONLY if:\n"
+            "  - The speech starts cleanly (NOT abruptly chopped mid-word/mid-phrase at the beginning), AND\n"
+            "  - The speech is intelligible English, AND\n"
+            "  - The speaker genuinely pauses mid-thought / trails off / leaves an incomplete clause (NOT a completed standalone statement or finished question).\n"
+            'Return ONLY JSON: {"keep": true|false, "heard": str, "reason": str}.'
         )
 
-    out: dict[str, dict[str, str]] = {}
-    batch_size = 20
-
-    def _call_one(chunk: list[dict[str, str]]) -> dict[str, dict[str, str]]:
-        req_payload: dict[str, Any] = {
+    def _call_one(item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        b64 = _pcm_to_wav_b64(item["pcm"])
+        extra_hint = ""
+        if item.get("context"):
+            extra_hint = (
+                "\nOptional reference note (use ONLY to verify factual accuracy — still return action=\"drop\" if the spoken question "
+                "is not self-contained without seeing this note): "
+                + str(item["context"])[:650]
+            )
+        elif item.get("verify_meta"):
+            extra_hint = "\nTarget metadata & labels:\n" + json.dumps(item["verify_meta"], ensure_ascii=False)
+        payload = {
             "model": model,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": sys_msg},
-                {"role": "user", "content": json.dumps(chunk, ensure_ascii=False)},
+            "max_output_tokens": 350,
+            "text": {"format": {"type": "json_object"}},
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": base_prompt + extra_hint},
+                        {"type": "input_audio", "audio_url": f"data:audio/wav;base64,{b64}"},
+                    ],
+                }
             ],
         }
-        if use_openai_native:
-            req_payload["max_completion_tokens"] = 4096
-        else:
-            req_payload["max_tokens"] = 2400
-            req_payload["temperature"] = 0.2
-        body = json.dumps(req_payload).encode("utf-8")
         req = urllib.request.Request(
-            url,
-            data=body,
+            "https://api.openai.com/v1/responses",
+            data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
-                "User-Agent": "halo-v17-builder/1.0",
+                "User-Agent": "halo-v17-astra-audio/1.0",
             },
             method="POST",
         )
         for attempt in range(3):
             try:
                 with urllib.request.urlopen(req, timeout=90) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                raw_txt = str(payload["choices"][0]["message"]["content"]).strip()
-                parsed = json.loads(raw_txt)
+                    data = json.loads(resp.read().decode("utf-8"))
+                txt = data.get("output_text") or ""
+                if not txt:
+                    for out_item in data.get("output") or []:
+                        for c in out_item.get("content") or []:
+                            if c.get("type") in ("output_text", "text") and c.get("text"):
+                                txt += c["text"]
+                parsed = json.loads(txt.strip())
                 if isinstance(parsed, dict):
-                    return {str(k): v for k, v in parsed.items() if isinstance(v, dict)}
+                    return str(item["id"]), parsed
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError) as exc:
-                print(f"  [warn] label batch ({model}) attempt {attempt + 1} failed: {exc}", flush=True)
+                if attempt == 2:
+                    print(f"  [warn] astra audio ({item['id']}) failed: {exc}", flush=True)
                 time.sleep(1.5 * (attempt + 1))
-        return {}
+        return str(item["id"]), {}
 
-    chunks = [items[i : i + batch_size] for i in range(0, len(items), batch_size)]
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        for res in pool.map(_call_one, chunks):
-            out.update(res)
+    out: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for k, v in pool.map(_call_one, items):
+            if v:
+                out[k] = v
     return out
 
 
@@ -332,10 +408,10 @@ def _trim_and_pad_with_balanced_floor(
 )
 def build_v17_human(
     n_slurp_delegate: int = 240,
-    n_slurp_say: int = 150,
+    n_slurp_say: int = 160,
     n_minds14_delegate: int = 160,
-    n_heysquad_say: int = 240,
-    n_smart_turn_pause: int = 140,
+    n_heysquad_say: int = 260,
+    n_smart_turn_pause_candidates: int = 200,
     n_ami_wait: int = 120,
     n_v15_synthetic_cap: int = 440,
 ) -> dict[str, Any]:
@@ -348,6 +424,7 @@ def build_v17_human(
     rng = random.Random(20261217)
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
     wav_root = OUT_ROOT / "wavs"
+    shutil.rmtree(wav_root, ignore_errors=True)
     wav_root.mkdir(parents=True, exist_ok=True)
 
     tones: list[np.ndarray] = []
@@ -374,7 +451,7 @@ def build_v17_human(
         return hashlib.sha1(np.clip(pcm * 32767.0, -32768, 32767).astype(np.int16).tobytes()).hexdigest()
 
     # ------------------------------------------------------------------
-    # 1. REAL HUMAN SLURP (train split ONLY -> delegate & direct say, 100% unique transcripts!)
+    # 1. REAL HUMAN SLURP (train split ONLY -> delegate & direct say, 100% unique transcripts + silence-trimmed!)
     # ------------------------------------------------------------------
     print("[1/6] Loading real human SLURP (train split ONLY)...", flush=True)
     ds_slurp = load_dataset("marcel-gohsen/slurp", split="train", streaming=True).cast_column("audio", Audio(decode=False))
@@ -401,23 +478,26 @@ def build_v17_human(
         if is_say and len(slurp_say_raw) >= n_slurp_say:
             continue
         try:
-            pcm = _decode_audio_16k(row["audio"])
+            raw_pcm = _decode_audio_16k(row["audio"])
         except Exception:
             continue
+        if _starts_mid_word(raw_pcm):
+            continue
+        pcm = _trim_raw_speech(raw_pcm)
         dur = len(pcm) / SAMPLE_RATE
-        if not (0.9 <= dur <= 9.5):
+        if not (0.8 <= dur <= 9.0):
             continue
         h = _pcm_hash(pcm)
         if h in seen_hashes:
             continue
         seen_hashes.add(h)
         seen_slurp_txts.add(norm_txt)
-        entry = {"id": f"slurp_{row.get('id', i)}", "transcript": txt, "domain": intent, "pcm": pcm}
+        entry = {"id": f"slurp_{row.get('id', i)}", "src": "slurp", "domain": intent, "pcm": pcm}
         (slurp_del_raw if is_del else slurp_say_raw).append(entry)
     print(f"  Collected SLURP real human: delegate={len(slurp_del_raw)}, direct_say={len(slurp_say_raw)}", flush=True)
 
     # ------------------------------------------------------------------
-    # 2. REAL HUMAN MINDS-14 (en-US, en-GB, en-AU -> spontaneous multi-accent delegate)
+    # 2. REAL HUMAN MINDS-14 (en-US, en-GB, en-AU -> spontaneous multi-accent, silence-trimmed!)
     # ------------------------------------------------------------------
     print("[2/6] Loading real human PolyAI/minds14 (en-US/en-GB/en-AU)...", flush=True)
     minds_raw: list[dict[str, Any]] = []
@@ -434,125 +514,180 @@ def build_v17_human(
             if len(txt.split()) < 4 or len(txt) > 180:
                 continue
             try:
-                pcm = _decode_audio_16k(row["audio"])
+                raw_pcm = _decode_audio_16k(row["audio"])
             except Exception:
                 continue
+            if _starts_mid_word(raw_pcm):
+                continue
+            pcm = _trim_raw_speech(raw_pcm)
             dur = len(pcm) / SAMPLE_RATE
-            if not (1.2 <= dur <= 12.0):
+            if not (1.0 <= dur <= 10.5):
                 continue
             h = _pcm_hash(pcm)
             if h in seen_hashes:
                 continue
             seen_hashes.add(h)
-            minds_raw.append({"id": f"minds_{accent}_{i}", "transcript": txt, "domain": f"banking_{accent}", "pcm": pcm})
+            minds_raw.append({"id": f"minds_{accent}_{i}", "src": "minds", "domain": f"banking_{accent}", "pcm": pcm})
             got += 1
     print(f"  Collected MINDS-14 real human: {len(minds_raw)}", flush=True)
 
-    # Label all real human delegate requests in one batched LLM pass (strictly grounded in spoken transcript!)
-    del_all = slurp_del_raw + minds_raw
-    del_labels = _llm_label_batch(
-        [{"id": x["id"], "transcript": x["transcript"], "domain": x["domain"]} for x in del_all],
-        mode="delegate",
-    )
-    for idx, item in enumerate(del_all):
-        lbl = del_labels.get(item["id"])
-        if not lbl:
-            continue
-        q = _clean_plain(lbl.get("query", ""))
-        wres = _clean_plain(lbl.get("worker_result", ""))
-        rep = _clean_plain(lbl.get("reply", ""))
-        if not (q and wres and rep) or any(bad in rep.lower() for bad in _REFUSAL_SUBSTRINGS):
-            continue
-        lead_s = rng.uniform(0.2, 1.0) if (idx % 4 != 0) else rng.uniform(4.0, 10.0)
-        bg_delay = rng.choice([1.2, 1.8, 2.4, 3.2, 4.0])
-        u_dur = len(item["pcm"]) / SAMPLE_RATE
-        call_t = _snap200(lead_s + u_dur + 0.4)
-        bg_t = _snap200(call_t + bg_delay)
-        say_t = _snap200(bg_t + 0.4)
-        trail_s = max(2.0, (say_t - (lead_s + u_dur)) + 1.8)
-        full_pcm, _, aug = _trim_and_pad_with_balanced_floor(
-            item["pcm"], lead_s=lead_s, trail_s=trail_s, rng=rng, tones=tones, use_room_floor=(idx % 2 == 0)
-        )
-        cid = f"v17_hdel_{idx:04d}"
-        wp, dur_s, n_frames = _save_wav("human_delegate", cid, full_pcm)
-        evs = _dedup_events_safe(
-            [
-                {"t": call_t, "action": format_gemma_tool_call("delegate", {"query": q})},
-                {"t": say_t, "action": f"<say> {rep}"},
-            ],
-            dur_s,
-        )
-        call_tick = max(0, int(round(call_t * 5)) - 1)
-        all_rows.append(
-            {
-                "clip_id": cid,
-                "group_id": f"v17_hdel:{item['id']}",
-                "split": "train",
-                "slice": "human_delegate",
-                "sub_slice": item["domain"],
-                "source": f"human/{item['id'].split('_')[0]}",
-                "augmentation": aug,
-                "modality": "audio_stream",
-                "stream_format": "v4",
-                "system_prompt": PLAIN_SYSTEM_PROMPTS[idx % len(PLAIN_SYSTEM_PROMPTS)],
-                "history": _maybe_history(idx),
-                "tool_declarations": [SINGLE_DELEGATE_DECL],
-                "wav_path": wp,
-                "n_frames": n_frames,
-                "duration_s": dur_s,
-                "events": evs,
-                "bg_injections": [{"t": bg_t, "text": format_gemma_tool_response("delegate", {"result": wres})}],
-                "ignore_wait_ticks": [call_tick - 1] if call_tick >= 1 else [],
-            }
-        )
-
     # ------------------------------------------------------------------
-    # 3. REAL HUMAN HeySQuAD_human (train split ONLY) + SLURP direct_say -> direct say QA
+    # 3. REAL HUMAN HeySQuAD_human (strided every 220 rows across all 72k train rows -> ~260 distinct Wikipedia articles!)
     # ------------------------------------------------------------------
-    print("[3/6] Loading real human yijingwu/HeySQuAD_human (train split ONLY)...", flush=True)
+    print("[3/6] Loading real human yijingwu/HeySQuAD_human (strided across all 72k train rows)...", flush=True)
     ds_hsq = load_dataset("yijingwu/HeySQuAD_human", split="train", streaming=True).cast_column("audio", Audio(decode=False))
     hsq_raw: list[dict[str, Any]] = []
+    seen_hsq_contexts: set[str] = set()
     for i, row in enumerate(ds_hsq):
         if len(hsq_raw) >= n_heysquad_say:
             break
-        if i > 6000:
-            break
+        if i % 220 != 0:
+            continue
         if row.get("is_impossible"):
             continue
+        ctx = _clean_plain(row.get("context") or "")
+        if not ctx:
+            continue
+        ctx_hash = hashlib.sha1(ctx[:300].encode("utf-8")).hexdigest()
+        if ctx_hash in seen_hsq_contexts:
+            continue
         q_txt = _clean_plain(row.get("question") or row.get("transcription") or "")
-        ans_list = row.get("answers") or []
-        ans_hint = ""
-        if isinstance(ans_list, list) and ans_list:
-            first = ans_list[0]
-            ans_hint = _clean_plain(first.get("text", "") if isinstance(first, dict) else str(first))
-        elif isinstance(ans_list, dict) and ans_list.get("text"):
-            ans_hint = _clean_plain(ans_list["text"][0])
-        if not (q_txt and ans_hint) or len(q_txt.split()) < 3:
+        if len(q_txt.split()) < 4:
             continue
         try:
-            pcm = _decode_audio_16k(row["audio"])
+            raw_pcm = _decode_audio_16k(row["audio"])
         except Exception:
             continue
+        if _starts_mid_word(raw_pcm):
+            continue
+        pcm = _trim_raw_speech(raw_pcm)
         dur = len(pcm) / SAMPLE_RATE
-        if not (0.8 <= dur <= 9.0):
+        if not (0.8 <= dur <= 8.5):
             continue
         h = _pcm_hash(pcm)
         if h in seen_hashes:
             continue
         seen_hashes.add(h)
-        hsq_raw.append({"id": f"hsq_{row.get('id', i)}", "transcript": q_txt, "hint": ans_hint, "pcm": pcm})
+        seen_hsq_contexts.add(ctx_hash)
+        hsq_raw.append({"id": f"hsq_{row.get('id', i)}", "src": "heysquad", "domain": "heysquad", "context": ctx, "pcm": pcm})
+    print(f"  Collected HeySQuAD real human: {len(hsq_raw)} clips across {len(seen_hsq_contexts)} distinct Wikipedia articles", flush=True)
 
     # ------------------------------------------------------------------
-    # 4. REAL HUMAN pipecat-ai/smart-turn-data-v3.2-train (STRICTLY eng & synthetic==False, pause=False -> wait!)
-    # Note: real-human Smart-Turn rows have spoken_text=None, so we ONLY use them for mid-turn pauses (wait).
+    # Native audio labeling with gpt-6.3-astra across ALL real-human utterance clips!
     # ------------------------------------------------------------------
-    print("[4/6] Loading real human pipecat-ai/smart-turn-data-v3.2-train (eng, non-synthetic pauses)...", flush=True)
+    utterance_all = slurp_del_raw + slurp_say_raw + minds_raw + hsq_raw
+    print(f"  Listening & labeling {len(utterance_all)} real-human WAVs natively via gpt-6.3-astra...", flush=True)
+    astra_labels = _astra_label_audio_batch(utterance_all, mode="utterance")
+
+    n_del_kept, n_say_kept, n_utt_dropped = 0, 0, 0
+    for item in utterance_all:
+        lbl = astra_labels.get(item["id"])
+        if not lbl:
+            n_utt_dropped += 1
+            continue
+        act_kind = str(lbl.get("action", "drop")).strip().lower()
+        if act_kind == "delegate":
+            q = _clean_plain(lbl.get("query", ""))
+            wres = _clean_plain(lbl.get("worker_result", ""))
+            rep = _clean_plain(lbl.get("reply", ""))
+            if not (q and wres and rep) or any(bad in rep.lower() for bad in _REFUSAL_SUBSTRINGS):
+                n_utt_dropped += 1
+                continue
+            lead_s = rng.uniform(0.2, 1.0) if (n_del_kept % 4 != 0) else rng.uniform(4.0, 9.5)
+            bg_delay = rng.choice([1.2, 1.8, 2.4, 3.2, 4.0])
+            u_dur = len(item["pcm"]) / SAMPLE_RATE
+            call_t = _snap200(lead_s + u_dur + 0.4)
+            bg_t = _snap200(call_t + bg_delay)
+            say_t = _snap200(bg_t + 0.4)
+            trail_s = max(2.0, (say_t - (lead_s + u_dur)) + 1.8)
+            full_pcm, _, aug = _trim_and_pad_with_balanced_floor(
+                item["pcm"], lead_s=lead_s, trail_s=trail_s, rng=rng, tones=tones, use_room_floor=(n_del_kept % 2 == 0)
+            )
+            cid = f"v17_hdel_{n_del_kept:04d}"
+            wp, dur_s, n_frames = _save_wav("human_delegate", cid, full_pcm)
+            evs = _dedup_events_safe(
+                [
+                    {"t": call_t, "action": format_gemma_tool_call("delegate", {"query": q})},
+                    {"t": say_t, "action": f"<say> {rep}"},
+                ],
+                dur_s,
+            )
+            call_tick = max(0, int(round(call_t * 5)) - 1)
+            all_rows.append(
+                {
+                    "clip_id": cid,
+                    "group_id": f"v17_hdel:{item['id']}",
+                    "split": "train",
+                    "slice": "human_delegate",
+                    "sub_slice": item["domain"],
+                    "source": f"human/{item['src']}",
+                    "augmentation": aug,
+                    "modality": "audio_stream",
+                    "stream_format": "v4",
+                    "system_prompt": PLAIN_SYSTEM_PROMPTS[n_del_kept % len(PLAIN_SYSTEM_PROMPTS)],
+                    "history": _maybe_history(n_del_kept),
+                    "tool_declarations": [SINGLE_DELEGATE_DECL],
+                    "wav_path": wp,
+                    "n_frames": n_frames,
+                    "duration_s": dur_s,
+                    "events": evs,
+                    "bg_injections": [{"t": bg_t, "text": format_gemma_tool_response("delegate", {"result": wres})}],
+                    "ignore_wait_ticks": [call_tick - 1] if call_tick >= 1 else [],
+                }
+            )
+            n_del_kept += 1
+        elif act_kind == "say":
+            rep = _clean_plain(lbl.get("reply", ""))
+            if not rep or any(bad in rep.lower() for bad in _REFUSAL_SUBSTRINGS):
+                n_utt_dropped += 1
+                continue
+            lead_s = rng.uniform(0.2, 1.0) if (n_say_kept % 5 != 0) else rng.uniform(5.5, 12.0)
+            trail_s = rng.uniform(2.0, 3.6)
+            full_pcm, u_end, aug = _trim_and_pad_with_balanced_floor(
+                item["pcm"], lead_s=lead_s, trail_s=trail_s, rng=rng, tones=tones, use_room_floor=(n_say_kept % 2 == 0)
+            )
+            say_t = _snap200(u_end + 0.4)
+            cid = f"v17_hsay_{n_say_kept:04d}"
+            wp, dur_s, n_frames = _save_wav("human_say", cid, full_pcm)
+            evs = _dedup_events_safe([{"t": say_t, "action": f"<say> {rep}"}], dur_s)
+            say_tick = max(0, int(round(say_t * 5)) - 1)
+            all_rows.append(
+                {
+                    "clip_id": cid,
+                    "group_id": f"v17_hsay:{item['id']}",
+                    "split": "train",
+                    "slice": f"human_{item['src']}_say",
+                    "sub_slice": item["src"],
+                    "source": f"human/{item['src']}",
+                    "augmentation": aug,
+                    "modality": "audio_stream",
+                    "stream_format": "v4",
+                    "system_prompt": PLAIN_SYSTEM_PROMPTS[n_say_kept % len(PLAIN_SYSTEM_PROMPTS)],
+                    "history": _maybe_history(n_say_kept),
+                    "tool_declarations": [SINGLE_DELEGATE_DECL],
+                    "wav_path": wp,
+                    "n_frames": n_frames,
+                    "duration_s": dur_s,
+                    "events": evs,
+                    "bg_injections": [],
+                    "ignore_wait_ticks": [say_tick - 1] if say_tick >= 1 else [],
+                }
+            )
+            n_say_kept += 1
+        else:
+            n_utt_dropped += 1
+    print(f"  Astra audio labeling done: delegate={n_del_kept}, say={n_say_kept}, dropped={n_utt_dropped}", flush=True)
+
+    # ------------------------------------------------------------------
+    # 4. REAL HUMAN pipecat-ai/smart-turn-data-v3.2-train (clean-start pauses verified by gpt-6.3-astra!)
+    # ------------------------------------------------------------------
+    print("[4/6] Loading & audio-verifying real human Smart-Turn mid-thought pauses...", flush=True)
     ds_st = load_dataset("pipecat-ai/smart-turn-data-v3.2-train", split="train", streaming=True).cast_column("audio", Audio(decode=False))
     st_pause_raw: list[dict[str, Any]] = []
     for i, row in enumerate(ds_st):
-        if len(st_pause_raw) >= n_smart_turn_pause:
+        if len(st_pause_raw) >= n_smart_turn_pause_candidates:
             break
-        if i > 45000:
+        if i > 60000:
             break
         if str(row.get("language", "")).lower() != "eng":
             continue
@@ -561,74 +696,33 @@ def build_v17_human(
         if row.get("endpoint_bool") is not False:
             continue
         try:
-            pcm = _decode_audio_16k(row["audio"])
+            raw_pcm = _decode_audio_16k(row["audio"])
         except Exception:
             continue
+        if _starts_mid_word(raw_pcm):
+            continue
+        pcm = _trim_raw_speech(raw_pcm)
         dur = len(pcm) / SAMPLE_RATE
-        if not (0.6 <= dur <= 10.0):
+        if not (0.8 <= dur <= 9.0):
             continue
         h = _pcm_hash(pcm)
         if h in seen_hashes:
             continue
         seen_hashes.add(h)
-        st_pause_raw.append({"id": f"st_{row.get('id', i)}", "transcript": "", "hint": "", "pcm": pcm})
-    print(f"  Collected HeySQuAD={len(hsq_raw)}, SmartTurn real human pause={len(st_pause_raw)}", flush=True)
+        st_pause_raw.append({"id": f"st_{row.get('id', i)}", "pcm": pcm})
 
-    # Batch-label all direct-say human clips (SLURP direct + HeySQuAD — 100% real paired transcripts)
-    say_all = (
-        [{"id": x["id"], "transcript": x["transcript"], "hint": x["domain"], "pcm": x["pcm"], "src": "slurp"} for x in slurp_say_raw]
-        + [{"id": x["id"], "transcript": x["transcript"], "hint": f"factual answer: {x['hint']}", "pcm": x["pcm"], "src": "heysquad"} for x in hsq_raw]
-    )
-    say_labels = _llm_label_batch(
-        [{"id": x["id"], "transcript": x["transcript"], "hint": x["hint"]} for x in say_all],
-        mode="say",
-    )
-    for idx, item in enumerate(say_all):
-        lbl = say_labels.get(item["id"])
-        rep = _clean_plain((lbl or {}).get("reply", ""))
-        if not rep or any(bad in rep.lower() for bad in _REFUSAL_SUBSTRINGS):
+    pause_checks = _astra_label_audio_batch(st_pause_raw, mode="pause")
+    n_pause_kept = 0
+    for item in st_pause_raw:
+        chk = pause_checks.get(item["id"])
+        if not (chk and chk.get("keep") is True):
             continue
-        lead_s = rng.uniform(0.2, 1.0) if (idx % 5 != 0) else rng.uniform(6.0, 14.0)
-        trail_s = rng.uniform(2.0, 3.6)
-        full_pcm, u_end, aug = _trim_and_pad_with_balanced_floor(
-            item["pcm"], lead_s=lead_s, trail_s=trail_s, rng=rng, tones=tones, use_room_floor=(idx % 2 == 0)
-        )
-        say_t = _snap200(u_end + 0.4)
-        cid = f"v17_hsay_{idx:04d}"
-        wp, dur_s, n_frames = _save_wav("human_say", cid, full_pcm)
-        evs = _dedup_events_safe([{"t": say_t, "action": f"<say> {rep}"}], dur_s)
-        say_tick = max(0, int(round(say_t * 5)) - 1)
-        all_rows.append(
-            {
-                "clip_id": cid,
-                "group_id": f"v17_hsay:{item['id']}",
-                "split": "train",
-                "slice": f"human_{item['src']}_say",
-                "sub_slice": item["src"],
-                "source": f"human/{item['src']}",
-                "augmentation": aug,
-                "modality": "audio_stream",
-                "stream_format": "v4",
-                "system_prompt": PLAIN_SYSTEM_PROMPTS[idx % len(PLAIN_SYSTEM_PROMPTS)],
-                "history": _maybe_history(idx),
-                "tool_declarations": [SINGLE_DELEGATE_DECL],
-                "wav_path": wp,
-                "n_frames": n_frames,
-                "duration_s": dur_s,
-                "events": evs,
-                "bg_injections": [],
-                "ignore_wait_ticks": [say_tick - 1] if say_tick >= 1 else [],
-            }
-        )
-
-    # Real human mid-turn pauses (SmartTurn endpoint_bool == False -> 100% WAIT!)
-    for idx, item in enumerate(st_pause_raw):
-        lead_s = rng.uniform(0.4, 2.0) if (idx % 3 != 0) else rng.uniform(5.5, 11.5)
+        lead_s = rng.uniform(0.4, 2.0) if (n_pause_kept % 3 != 0) else rng.uniform(5.0, 10.5)
         trail_s = rng.uniform(2.6, 4.8)
         full_pcm, _, aug = _trim_and_pad_with_balanced_floor(
-            item["pcm"], lead_s=lead_s, trail_s=trail_s, rng=rng, tones=tones, use_room_floor=(idx % 2 == 0)
+            item["pcm"], lead_s=lead_s, trail_s=trail_s, rng=rng, tones=tones, use_room_floor=(n_pause_kept % 2 == 0)
         )
-        cid = f"v17_hpause_{idx:04d}"
+        cid = f"v17_hpause_{n_pause_kept:04d}"
         wp, dur_s, n_frames = _save_wav("human_pause_wait", cid, full_pcm)
         all_rows.append(
             {
@@ -641,8 +735,8 @@ def build_v17_human(
                 "augmentation": aug,
                 "modality": "audio_stream",
                 "stream_format": "v4",
-                "system_prompt": PLAIN_SYSTEM_PROMPTS[idx % len(PLAIN_SYSTEM_PROMPTS)],
-                "history": _maybe_history(idx),
+                "system_prompt": PLAIN_SYSTEM_PROMPTS[n_pause_kept % len(PLAIN_SYSTEM_PROMPTS)],
+                "history": _maybe_history(n_pause_kept),
                 "tool_declarations": [SINGLE_DELEGATE_DECL],
                 "wav_path": wp,
                 "n_frames": n_frames,
@@ -651,6 +745,8 @@ def build_v17_human(
                 "bg_injections": [],
             }
         )
+        n_pause_kept += 1
+    print(f"  Verified SmartTurn real human pauses: kept={n_pause_kept} / {len(st_pause_raw)} candidates", flush=True)
 
     # ------------------------------------------------------------------
     # 5. REAL HUMAN MULTI-MEETING AMI (spread across 20+ DISTINCT meetings, <=6 clips/meeting!)
@@ -756,6 +852,8 @@ def build_v17_human(
     }
     v15_by_slice: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in v15_rows:
+        if "kokoro" in str(r.get("source", "")).lower():
+            continue
         sl = str(r.get("slice", ""))
         if sl in synth_caps or "followup" in sl or "cancel" in sl or "withdraw" in sl:
             v15_by_slice[sl].append(r)
@@ -772,7 +870,37 @@ def build_v17_human(
             synth_kept.append(rec)
     rng.shuffle(synth_kept)
     synth_kept = synth_kept[:n_v15_synthetic_cap]
-    all_rows.extend(synth_kept)
+    # Native audio verification of EVERY v15 synthetic clip via gpt-6.3-astra (drops truncated/garbled TTS!)
+    v15_verify_items: list[dict[str, Any]] = []
+    for r in synth_kept:
+        try:
+            vpcm, vsr = sf.read(r["wav_path"], dtype="float32")
+            if vpcm.ndim > 1:
+                vpcm = vpcm.mean(axis=1)
+            if vsr != SAMPLE_RATE:
+                from scipy.signal import resample_poly
+
+                g = math.gcd(vsr, SAMPLE_RATE)
+                vpcm = resample_poly(vpcm, SAMPLE_RATE // g, vsr // g).astype(np.float32)
+            v15_verify_items.append(
+                {
+                    "id": r["clip_id"],
+                    "pcm": vpcm.astype(np.float32),
+                    "verify_meta": {
+                        "slice": r.get("slice"),
+                        "system_prompt": r.get("system_prompt", ""),
+                        "events": r.get("events", []),
+                        "bg_injections": r.get("bg_injections", []),
+                    },
+                }
+            )
+        except Exception:
+            continue
+    print(f"  Audio-verifying ALL {len(v15_verify_items)} v15 synthetic clips natively via gpt-6.3-astra...", flush=True)
+    v15_checks = _astra_label_audio_batch(v15_verify_items, mode="verify_v15")
+    synth_verified = [r for r in synth_kept if (v15_checks.get(r["clip_id"]) or {}).get("keep") is True]
+    print(f"  Verified v15 core: kept={len(synth_verified)} / {len(synth_kept)} (dropped {len(synth_kept) - len(synth_verified)} broken/truncated)", flush=True)
+    all_rows.extend(synth_verified)
 
     # Hard verification gates (strict schema + anti-shortcut ROC-AUC)
     y_tr, durs_tr, fl10_tr = [], [], []
