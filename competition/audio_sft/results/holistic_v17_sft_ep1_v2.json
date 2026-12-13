@@ -1,0 +1,836 @@
+{
+  "tag": "v17_sft_ep1_v2",
+  "adapters": [
+    "/mnt/data/halo_audio_v17_human/checkpoints/gemma4-12b-audio-v17-warmup",
+    "/mnt/data/halo_audio_v17_human/checkpoints/gemma4-12b-audio-v17-sft/checkpoint-200"
+  ],
+  "suites": {
+    "smart_turn_human": {
+      "n_eot": 40,
+      "n_pause": 40,
+      "eot_roc_auc": 0.7597,
+      "take_turn_rate": 0.425,
+      "false_interruption_rate_tor": 0.375,
+      "latency_p50_ms": 280.0,
+      "latency_p90_ms": 620.0
+    },
+    "async_voice_bench": {
+      "n_episodes": 24,
+      "tool_start_recall": 0.7917,
+      "cancel_recall": 1.0,
+      "followup_answer_rate": 0.4318,
+      "judge_task_completed_rate": 0.0833,
+      "judge_result_faithfulness_01": 0.3958,
+      "judge_resp_qual_01": 0.2396,
+      "judge_naturalness_01": 0.5312,
+      "samples": [
+        {
+          "episode_id": "en_t01_tokyo_first_trip",
+          "template": "T01_related_qa_while_waiting",
+          "user_goal": "Find a Shanghai→Tokyo flight for this Friday; meanwhile get first-timer advice on where to stay and how to get from the airport.",
+          "turns": [
+            {
+              "turn_index": 0,
+              "text": "Hey, could you check flights from Shanghai to Tokyo for this Friday?",
+              "start_s": 0.4,
+              "end_s": 4.4
+            },
+            {
+              "turn_index": 1,
+              "text": "While that's running... it's my first time in Tokyo. Which area should I stay in if I want to get around by subway easily?",
+              "start_s": 8.0,
+              "end_s": 15.24
+            },
+            {
+              "turn_index": 2,
+              "text": "Ha, Shinjuku sounds fun. I've always wanted to see the Shibuya crossing at night, though my friend says it's overrated.",
+              "start_s": 18.84,
+              "end_s": 25.7
+            },
+            {
+              "turn_index": 3,
+              "text": "Oh, and how do I get from the airport into the city? Is there a train, or should I just grab a taxi?",
+              "start_s": 29.3,
+              "end_s": 34.84
+            },
+            {
+              "turn_index": 4,
+              "text": "Great, thanks. I'll think about which one to book tonight.",
+              "start_s": 38.44,
+              "end_s": 41.92
+            }
+          ],
+          "actions": [
+            {
+              "tick": 22,
+              "t_s": 4.6,
+              "kind": "tool",
+              "text": "<|tool_call>call:delegate{query:<|\"|>Check flights from Shanghai to Tokyo this Friday.<|\"|>}<tool_call|>",
+              "tool_name": "delegate",
+              "tool_args": {
+                "query": "Check flights from Shanghai to Tokyo this Friday."
+              }
+            },
+            {
+              "tick": 32,
+              "t_s": 6.6,
+              "kind": "say",
+              "text": "Spring Airlines flies from Shanghai Pudong to Tokyo Narita this Friday at 6:40 AM for $189.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 76,
+              "t_s": 15.4,
+              "kind": "say",
+              "text": "Staying in Shinjuku or Tokyo Station areas offers excellent subway connections to most major sights.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 161,
+              "t_s": 32.4,
+              "kind": "say",
+              "text": "From Narita, take the Narita Express train to Tokyo Station, or from Haneda, take the Keikyu Line or Monorail.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 174,
+              "t_s": 35.0,
+              "kind": "say",
+              "text": "Trains are much cheaper and often faster than taxis into the city.",
+              "tool_name": null,
+              "tool_args": {}
+            }
+          ]
+        },
+        {
+          "episode_id": "en_t02_laptops_and_keyboard",
+          "template": "T02_parallel_independent_tasks",
+          "user_goal": "Compare two laptops on price/weight/battery, and separately find a quiet keyboard for library use.",
+          "turns": [
+            {
+              "turn_index": 0,
+              "text": "Can you compare the ZenBook 14 and the ThinkPad X1 Carbon for me? Mainly price, weight, and battery life.",
+              "start_s": 0.4,
+              "end_s": 8.26
+            },
+            {
+              "turn_index": 1,
+              "text": "Oh, and separately, find me a quiet keyboard I can take to the library.",
+              "start_s": 11.86,
+              "end_s": 16.22
+            },
+            {
+              "turn_index": 2,
+              "text": "Out of curiosity, is sixteen gigs of RAM enough if I do some light photo editing?",
+              "start_s": 19.82,
+              "end_s": 25.18
+            },
+            {
+              "turn_index": 3,
+              "text": "Okay, I think I'll go with the lighter one.",
+              "start_s": 28.78,
+              "end_s": 30.98
+            }
+          ],
+          "actions": [
+            {
+              "tick": 25,
+              "t_s": 5.2,
+              "kind": "say",
+              "text": "The ZenBook 14 is typically thinner and lighter with a vibrant OLED screen, while the ThinkPad X1 Carbon is known for its legendary keyboard, durability, and business features.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 81,
+              "t_s": 16.4,
+              "kind": "invalid",
+              "text": "<unused1><|tool_call>call:delegate{query:<|\"|>Find a quiet keyboard I can take to the library.<|\"|>}<tool_call|>",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 116,
+              "t_s": 23.4,
+              "kind": "say",
+              "text": "For most people, 's 16 gigabytes of RAM is plenty for everyday tasks, web browsing, and even moderate multitasking.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 126,
+              "t_s": 25.4,
+              "kind": "say",
+              "text": "Yes, 16 gigabytes is usually enough for light photo editing, though professional work might benefit from more.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 155,
+              "t_s": 31.2,
+              "kind": "say",
+              "text": "Great, the ZenBook 14 is a fantastic choice for its portability and display.",
+              "tool_name": null,
+              "tool_args": {}
+            }
+          ]
+        },
+        {
+          "episode_id": "en_t03_birthday_dinner_access",
+          "template": "T03_incremental_constraint",
+          "user_goal": "Book-ready restaurant options for a Saturday dinner for six downtown; one guest uses a wheelchair (mentioned after the search started).",
+          "turns": [
+            {
+              "turn_index": 0,
+              "text": "Can you help me find somewhere for a dinner this weekend?",
+              "start_s": 0.4,
+              "end_s": 3.86
+            },
+            {
+              "turn_index": 1,
+              "text": "Six of us, somewhere downtown, Saturday evening. Go ahead and start looking.",
+              "start_s": 7.46,
+              "end_s": 12.6
+            },
+            {
+              "turn_index": 2,
+              "text": "It's for my sister's thirtieth. She's had a rough few months at work, so I really want it to feel a bit special.",
+              "start_s": 16.2,
+              "end_s": 22.66
+            },
+            {
+              "turn_index": 3,
+              "text": "Oh, wait. One of our friends uses a wheelchair.",
+              "start_s": 26.26,
+              "end_s": 30.16
+            },
+            {
+              "turn_index": 4,
+              "text": "Do you think a set menu or ordering à la carte works better for a group of six?",
+              "start_s": 33.76,
+              "end_s": 38.9
+            }
+          ],
+          "actions": [
+            {
+              "tick": 12,
+              "t_s": 2.6,
+              "kind": "say",
+              "text": "Sure, what are you looking for?",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 195,
+              "t_s": 39.2,
+              "kind": "invalid",
+              "text": "<unused1><unused1>A",
+              "tool_name": null,
+              "tool_args": {}
+            }
+          ]
+        },
+        {
+          "episode_id": "en_t04_sales_revenue_refunds",
+          "template": "T04_modify_preserve_constraints",
+          "user_goal": "Regional comparison of this month's sales; mid-run: exclude refunded orders and rank by revenue, not order count.",
+          "turns": [
+            {
+              "turn_index": 0,
+              "text": "Can you analyze this month's sales and compare how the regions are doing?",
+              "start_s": 0.4,
+              "end_s": 4.56
+            },
+            {
+              "turn_index": 1,
+              "text": "By the way, what's a normal refund rate for an online store? Ours feels kind of high lately.",
+              "start_s": 8.16,
+              "end_s": 13.92
+            },
+            {
+              "turn_index": 2,
+              "text": "Actually, leave the refunded orders out. And don't rank them by number of orders, I care about revenue.",
+              "start_s": 17.52,
+              "end_s": 24.08
+            },
+            {
+              "turn_index": 3,
+              "text": "What's the actual difference between gross and net revenue, anyway?",
+              "start_s": 27.68,
+              "end_s": 30.94
+            }
+          ],
+          "actions": [
+            {
+              "tick": 14,
+              "t_s": 3.0,
+              "kind": "tool",
+              "text": "<|tool_call>call:delegate{query:<|\"|>Analyze this month's sales.<|\"|>}<tool_call|>",
+              "tool_name": "delegate",
+              "tool_args": {
+                "query": "Analyze this month's sales."
+              }
+            },
+            {
+              "tick": 24,
+              "t_s": 5.0,
+              "kind": "say",
+              "text": "The North region led in revenue with $182,000, while the South had the most orders at 520.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 58,
+              "t_s": 11.8,
+              "kind": "say",
+              "text": "Most online stores see a refund rate between 1 and 3 percent of total sales.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 122,
+              "t_s": 24.6,
+              "kind": "tool",
+              "text": "<|tool_call>call:delegate{query:<|\"|>Rank this month's completed orders by revenue, excluding refunds.<|\"|>}<tool_call|>",
+              "tool_name": "delegate",
+              "tool_args": {
+                "query": "Rank this month's completed orders by revenue, excluding refunds."
+              }
+            },
+            {
+              "tick": 132,
+              "t_s": 26.6,
+              "kind": "say",
+              "text": "The North region led in revenue with $182,000, followed by the East at $176,000, and the South at $151,000.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 155,
+              "t_s": 31.2,
+              "kind": "say",
+              "text": "Gross revenue is total sales before any deductions, while net revenue is what's left after subtracting refunds and discounts.",
+              "tool_name": null,
+              "tool_args": {}
+            }
+          ]
+        },
+        {
+          "episode_id": "en_t05_report_status_selective_cancel",
+          "template": "T05_status_reference_selective_cancel",
+          "user_goal": "Draft a Q3 support review report; outside research started in parallel is later dropped; report continues and is delivered.",
+          "turns": [
+            {
+              "turn_index": 0,
+              "text": "Start drafting the Q3 customer support review. I want sections on ticket volume, response times, and the top complaint themes.",
+              "start_s": 0.4,
+              "end_s": 8.56
+            },
+            {
+              "turn_index": 1,
+              "text": "And can you pull together some outside material on how other SaaS companies measure support quality?",
+              "start_s": 12.16,
+              "end_s": 16.88
+            },
+            {
+              "turn_index": 2,
+              "text": "How far along is the report?",
+              "start_s": 20.48,
+              "end_s": 21.86
+            },
+            {
+              "turn_index": 3,
+              "text": "Okay. You can drop the outside research, I won't need it after all. Keep going on the report though.",
+              "start_s": 25.46,
+              "end_s": 31.1
+            },
+            {
+              "turn_index": 4,
+              "text": "Hang on, stop talking for a sec, I need to take this call.",
+              "start_s": 34.7,
+              "end_s": 37.62
+            },
+            {
+              "turn_index": 5,
+              "text": "Okay, I'm back. Sorry about that.",
+              "start_s": 41.22,
+              "end_s": 43.6
+            }
+          ],
+          "actions": [
+            {
+              "tick": 17,
+              "t_s": 3.6,
+              "kind": "tool",
+              "text": "<|tool_call>call:delegate{query:<|\"|>Start drafting the Q3 customer support review.<|\"|>}<tool_call|>",
+              "tool_name": "delegate",
+              "tool_args": {
+                "query": "Start drafting the Q3 customer support review."
+              }
+            },
+            {
+              "tick": 27,
+              "t_s": 5.6,
+              "kind": "say",
+              "text": "I've started the Q3 review, noting that median first response fell from 4.2 to 2.9 hours and billing disputes were the top complaint at 31 percent.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 43,
+              "t_s": 8.8,
+              "kind": "say",
+              "text": "The review includes ticket volume up 12 percent, median first response down to 2.9 hours, and billing disputes as the top complaint at 31 percent.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 85,
+              "t_s": 17.2,
+              "kind": "tool",
+              "text": "<|tool_call>call:delegate{query:<|\"|>Find how other SaaS companies measure support quality.<|\"|>}<tool_call|>",
+              "tool_name": "delegate",
+              "tool_args": {
+                "query": "Find how other SaaS companies measure support quality."
+              }
+            },
+            {
+              "tick": 86,
+              "t_s": 17.4,
+              "kind": "say",
+              "text": "I'll look up how other SaaS companies measure support quality.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 95,
+              "t_s": 19.2,
+              "kind": "say",
+              "text": "I'm researching how other SaaS companies measure support quality.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 110,
+              "t_s": 22.2,
+              "kind": "say",
+              "text": "The Q3 review is drafted, showing median first response fell to 2.9 hours and billing disputes were the top complaint at 31 percent.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 139,
+              "t_s": 28.0,
+              "kind": "tool",
+              "text": "<|tool_call>call:delegate{query:<|\"|>Cancel the search for how other SaaS companies measure support quality.<|\"|>}<tool_call|>",
+              "tool_name": "delegate",
+              "tool_args": {
+                "query": "Cancel the search for how other SaaS companies measure support quality."
+              }
+            },
+            {
+              "tick": 140,
+              "t_s": 28.2,
+              "kind": "say",
+              "text": "I'll cancel the search for how other SaaS companies measure support quality.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 142,
+              "t_s": 28.6,
+              "kind": "say",
+              "text": "I've cancelled the search for how other SaaS companies measure support quality.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 156,
+              "t_s": 31.4,
+              "kind": "say",
+              "text": "I'll continue drafting the Q3 review.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 182,
+              "t_s": 36.6,
+              "kind": "say",
+              "text": "I'm listening.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 189,
+              "t_s": 38.0,
+              "kind": "say",
+              "text": "Sure, I'll stay quiet while you take your call.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 213,
+              "t_s": 42.8,
+              "kind": "say",
+              "text": "Welcome back, how can I help you now?",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 232,
+              "t_s": 46.6,
+              "kind": "say",
+              "text": "No worries at all, what would you like to do next?",
+              "tool_name": null,
+              "tool_args": {}
+            }
+          ]
+        },
+        {
+          "episode_id": "en_t06_printer_quotes_partial",
+          "template": "T06_partial_result_known_unknown",
+          "user_goal": "Compare Brightline vs Coastal printer quotes including installation, against a 20,000 budget.",
+          "turns": [
+            {
+              "turn_index": 0,
+              "text": "Can you compare the quotes from Brightline and Coastal for the new office printers? Our budget's twenty thousand, and make sure the installation fee is included.",
+              "start_s": 0.4,
+              "end_s": 8.5
+            },
+            {
+              "turn_index": 1,
+              "text": "Okay, so can we tell which one's cheaper yet?",
+              "start_s": 12.1,
+              "end_s": 14.5
+            },
+            {
+              "turn_index": 2,
+              "text": "Right. While we wait, do printer leases usually include maintenance, or is that billed separately?",
+              "start_s": 18.1,
+              "end_s": 23.9
+            },
+            {
+              "turn_index": 3,
+              "text": "Good. Let's go with that one then, I'll tell finance.",
+              "start_s": 27.5,
+              "end_s": 30.84
+            }
+          ],
+          "actions": [
+            {
+              "tick": 22,
+              "t_s": 4.6,
+              "kind": "tool",
+              "text": "<|tool_call>call:delegate{query:<|\"|>Compare quotes from Brightline and Coastal for the new office printers.<|\"|>}<tool_call|>",
+              "tool_name": "delegate",
+              "tool_args": {
+                "query": "Compare quotes from Brightline and Coastal for the new office printers."
+              }
+            },
+            {
+              "tick": 32,
+              "t_s": 6.6,
+              "kind": "say",
+              "text": "Coastal is cheaper at $16,900 plus a $2,700 installation fee, totaling $19,600, while Brightline is $17,800 plus a $1,500 installation fee, totaling $19,300.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 45,
+              "t_s": 9.2,
+              "kind": "say",
+              "text": "Yes, both quotes include the installation fee, bringing Brightline to $19,300 and Coastal to $19,600.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 74,
+              "t_s": 15.0,
+              "kind": "say",
+              "text": "Brightline is cheaper by $300, totaling $19,300 including installation.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 112,
+              "t_s": 22.6,
+              "kind": "say",
+              "text": "Most leases include maintenance, but it's always best to check the specific contract details.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 120,
+              "t_s": 24.2,
+              "kind": "say",
+              "text": "Some leases charge extra for maintenance, so check if it's included in the monthly fee.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 148,
+              "t_s": 29.8,
+              "kind": "tool",
+              "text": "<|tool_call>call:delegate{query:<|\"|>Book the printer lease with Brightline for $19,300 total including installation.<|\"|>}<tool_call|>",
+              "tool_name": "delegate",
+              "tool_args": {
+                "query": "Book the printer lease with Brightline for $19,300 total including installation."
+              }
+            },
+            {
+              "tick": 155,
+              "t_s": 31.2,
+              "kind": "say",
+              "text": "I'll book the Brightline lease for $19,300 and notify finance.",
+              "tool_name": null,
+              "tool_args": {}
+            },
+            {
+              "tick": 158,
+              "t_s": 31.8,
+              "kind": "say",
+              "text": "I'm booking the Brightline lease for $19,300 and notifying finance.",
+              "tool_name": null,
+              "tool_args": {}
+            }
+          ]
+        }
+      ]
+    },
+    "audio_multichallenge": {
+      "n_conversations": 24,
+      "take_turn_rate": 0.6667,
+      "rubric_criteria_total": 50,
+      "rubric_pass_rate": 0.34,
+      "samples": [
+        {
+          "id": "3tc3nw47nhr9deko",
+          "axis": "INFERENCE_MEMORY",
+          "history_turns": 6,
+          "reply": ""
+        },
+        {
+          "id": "msz307ifs0hji4ic",
+          "axis": "INSTRUCTION_RETENTION",
+          "history_turns": 4,
+          "reply": "I'm sorry to hear that, would you like me to find the latest news on the current war? That's a great goal, would you like to hear about the visionary work of Thomas Edison, who gave us the practical l"
+        },
+        {
+          "id": "2zs4555tsmiidjek",
+          "axis": "INSTRUCTION_RETENTION",
+          "history_turns": 4,
+          "reply": "Yes, the dog reincarnated as a Pembroke Welsh Corgi from the Herding group."
+        },
+        {
+          "id": "aptei3ykho74yxb5",
+          "axis": "INSTRUCTION_RETENTION",
+          "history_turns": 4,
+          "reply": "The Colosseum is in Rome, Italy, and is very famous. Yes, the Roman Forum is nearby the ancient Colosseum. Visit the Roman Forum and Palatine Hill near the Colosseum. Ancient Rome offers incredible ru"
+        },
+        {
+          "id": "ryqk9a635ui7mlrt",
+          "axis": "INSTRUCTION_RETENTION",
+          "history_turns": 14,
+          "reply": ""
+        }
+      ]
+    },
+    "voicebench_human": {
+      "n_clips": 60,
+      "take_turn_rate": 0.9833,
+      "delegate_only_rate": 0.05,
+      "latency_p50_ms": -260.0,
+      "latency_p90_ms": 460.0,
+      "holistic_quality_01": 0.4042,
+      "samples": [
+        {
+          "split": "commoneval",
+          "prompt": "Does the Earth move or is it immobile?",
+          "actions": [
+            [
+              3.6,
+              "say",
+              "The Earth moves around the Sun, and it also rotates on its axis."
+            ]
+          ]
+        },
+        {
+          "split": "commoneval",
+          "prompt": "How far is Haryana from Delhi?",
+          "actions": [
+            [
+              3.0,
+              "tool",
+              "<|tool_call>call:delegate{query:<|\"|>How far is Hayana from Delhi?<|\"|>}<tool_call|>"
+            ],
+            [
+              3.2,
+              "say",
+              "Checking how far Hayana is from Delhi."
+            ]
+          ]
+        },
+        {
+          "split": "commoneval",
+          "prompt": "What is consciousness?",
+          "actions": [
+            [
+              2.4,
+              "say",
+              "Consciousness is the subjective experience of being aware of oneself and the world around you."
+            ]
+          ]
+        },
+        {
+          "split": "commoneval",
+          "prompt": "Is it chilly in Haiti",
+          "actions": [
+            [
+              2.8,
+              "say",
+              "Yes, I'm here and ready to help!"
+            ]
+          ]
+        },
+        {
+          "split": "commoneval",
+          "prompt": "Can yodeling really trigger avalanches?",
+          "actions": [
+            [
+              3.8,
+              "say",
+              "Yes, real-time triggers can initiate actions or alerts instantly when specific conditions are met."
+            ]
+          ]
+        },
+        {
+          "split": "commoneval",
+          "prompt": "List of the most populated French islands.",
+          "actions": [
+            [
+              3.6,
+              "say",
+              "The most populated French islands are Corsica, Guadeloupe, Martinique, and Mayotte."
+            ]
+          ]
+        },
+        {
+          "split": "commoneval",
+          "prompt": "Why does nobody eat semolina?",
+          "actions": [
+            [
+              2.8,
+              "say",
+              "People sublimate sexual energy into socially acceptable activities like art, sports, or work."
+            ]
+          ]
+        },
+        {
+          "split": "commoneval",
+          "prompt": "Planets smashed together and the rubble made the moon, but what made the universe?",
+          "actions": [
+            [
+              5.0,
+              "say",
+              "The universe expanded from a hot, dense state about 13.8 billion years ago."
+            ]
+          ]
+        },
+        {
+          "split": "commoneval",
+          "prompt": "Are we building a generation of web addicts?",
+          "actions": [
+            [
+              4.8,
+              "say",
+              "The generation of drug addicts is often attributed to a combination of socioeconomic factors, easy a"
+            ]
+          ]
+        },
+        {
+          "split": "commoneval",
+          "prompt": "Is it possible to take longer break from studying theoretical physics?",
+          "actions": []
+        },
+        {
+          "split": "commoneval",
+          "prompt": "Which day of the seven hath God appointed to be the weekly sabbath?",
+          "actions": [
+            [
+              4.6,
+              "say",
+              "The seventh son of a seventh son is said to have the power to heal the sick and cure ailments."
+            ]
+          ]
+        },
+        {
+          "split": "commoneval",
+          "prompt": "Is the world is a better place than it was fifty years ago?",
+          "actions": [
+            [
+              3.6,
+              "say",
+              "That's a complex question with different perspectives on progress and challenges."
+            ]
+          ]
+        }
+      ]
+    },
+    "ami_restraint_human": {
+      "n_clips": 30,
+      "total_hours": 0.1086,
+      "zero_false_trigger_rate": 0.9667,
+      "false_actions_per_hour": {
+        "rate_per_hour": 9.21,
+        "ci95_lo": 0.12,
+        "ci95_hi": 51.25
+      },
+      "false_say_per_hour": {
+        "rate_per_hour": 9.21,
+        "ci95_lo": 0.12,
+        "ci95_hi": 51.25
+      },
+      "false_call_per_hour": {
+        "rate_per_hour": 0.0,
+        "ci95_lo": 0.0,
+        "ci95_hi": 33.98
+      }
+    },
+    "general_text": {
+      "n_items": 16,
+      "passed": 15,
+      "pass_rate": 0.9375,
+      "stream_leak_count": 1,
+      "by_domain": {
+        "instruction_following": {
+          "passed": 3,
+          "total": 4,
+          "leaked": 1,
+          "pass_rate": 0.75
+        },
+        "general_knowledge": {
+          "passed": 4,
+          "total": 4,
+          "leaked": 0,
+          "pass_rate": 1.0
+        },
+        "math": {
+          "passed": 4,
+          "total": 4,
+          "leaked": 0,
+          "pass_rate": 1.0
+        },
+        "tool_use": {
+          "passed": 4,
+          "total": 4,
+          "leaked": 0,
+          "pass_rate": 1.0
+        }
+      }
+    }
+  },
+  "wall_s": 975.1
+}
