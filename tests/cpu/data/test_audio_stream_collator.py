@@ -190,7 +190,7 @@ def test_collator_builds_clean_model_forward_mixed_batch(tmp_path):
 
 
 def test_weighted_loss_fn_distinguishes_wait_dots_from_sentence_periods():
-    """A wait '.' immediately after -100 gets wait_weight; a period inside '<say> Hi.' gets action_weight."""
+    """A wait '.' immediately after -100 gets wait_weight; wait-only clips must NOT cancel wait_weight."""
     wait_id = 10
     # Positions: [audio(-100), wait(.), audio(-100), <say>(12), Hi(100), .(10), \n(11)]
     labels = torch.tensor([[LABEL_IGNORE_INDEX, wait_id, LABEL_IGNORE_INDEX, 12, 100, wait_id, 11]])
@@ -202,8 +202,49 @@ def test_weighted_loss_fn_distinguishes_wait_dots_from_sentence_periods():
 
     per_tok = F.cross_entropy(logits[:, :-1].reshape(-1, 128), labels[:, 1:].reshape(-1), ignore_index=-100, reduction="none")
     expected_weights = torch.tensor([0.30, 0.0, 1.0, 1.0, 1.0, 1.0])
-    expected = (per_tok * expected_weights).sum() / expected_weights.sum()
+    n_valid = (labels[:, 1:] != LABEL_IGNORE_INDEX).sum().float()
+    expected = (per_tok * expected_weights).sum() / n_valid
     assert torch.allclose(actual, expected, atol=1e-5)
+
+    # Wait-only clip with batch_size=1 must preserve exact wait_weight (no wait_weight/wait_weight cancellation!)
+    wait_only = torch.tensor([[LABEL_IGNORE_INDEX, wait_id, LABEL_IGNORE_INDEX, wait_id, LABEL_IGNORE_INDEX, wait_id]])
+    wo_logits = torch.randn(1, wait_only.shape[1], 128)
+    loss_008 = build_audio_stream_loss_fn(wait_id=wait_id, wait_weight=0.08, action_weight=1.0)({"logits": wo_logits}, wait_only)
+    loss_100 = build_audio_stream_loss_fn(wait_id=wait_id, wait_weight=1.0, action_weight=1.0)({"logits": wo_logits}, wait_only)
+    assert torch.allclose(loss_008, 0.08 * loss_100, atol=1e-5)
+
+    # decision_weight boosts boundary <unused1> / <|tool_call> without affecting plain-text anchors
+    dec_loss = build_audio_stream_loss_fn(
+        wait_id=wait_id,
+        wait_weight=0.10,
+        action_weight=1.0,
+        decision_weight=3.0,
+        decision_token_ids=[12, 22],
+    )({"logits": logits}, labels)
+    dec_weights = torch.tensor([0.10, 0.0, 3.0, 1.0, 1.0, 1.0])
+    assert torch.allclose(dec_loss, (per_tok * dec_weights).sum() / n_valid, atol=1e-5)
+
+
+def test_collator_supports_history_and_ignore_wait_ticks(tmp_path):
+    rec = _audio_record(tmp_path, "hist_grace", n_ticks=4, events=[{"t": 0.6, "action": "<say> Done."}])
+    rec["history"] = [
+        {"role": "user", "content": "I am flying to Tokyo next week."},
+        {"role": "assistant", "content": "Got it, Tokyo next week."},
+    ]
+    rec["ignore_wait_ticks"] = [1]
+    collator = AudioStreamDataCollator(_FakeProcessor(), max_length=512, wait_token="<unused0>", say_token="<unused1>")
+    batch = collator([rec])
+    ids = batch["input_ids"][0].tolist()
+    lbls = batch["labels"][0].tolist()
+    # History text appears in prefix before <|audio>
+    audio_bos_pos = ids.index(AUDIO_BOS_TOKEN_ID)
+    assert audio_bos_pos > 15
+    # Tick 0 wait is supervised, tick 1 wait is masked (-100) while staying in input_ids
+    wait_positions = [i for i, tok in enumerate(ids) if i > audio_bos_pos and tok == collator.wait_id]
+    assert len(wait_positions) == 3  # ticks 0, 1, 3
+    assert lbls[wait_positions[0]] == collator.wait_id
+    assert lbls[wait_positions[1]] == LABEL_IGNORE_INDEX
+    assert lbls[wait_positions[2]] == collator.wait_id
 
 
 def test_collator_rejects_frame_mismatch_and_overlength_and_cancel(tmp_path):

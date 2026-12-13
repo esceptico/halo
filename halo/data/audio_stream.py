@@ -644,6 +644,7 @@ def build_stream_prefix_ids(
     native: bool = False,
     single_tool: bool = False,
     tool_declarations: Sequence[str] | None = None,
+    history: Sequence[Mapping[str, Any]] | None = None,
     wait_token: str = STREAM_WAIT_TOKEN,
     say_token: str = STREAM_SAY_TOKEN,
 ) -> list[int]:
@@ -656,10 +657,15 @@ def build_stream_prefix_ids(
         adapted += "\n" + "".join(SINGLE_TOOL_DECLARATIONS)
     elif native:
         adapted += "\n" + "".join(TOOL_DECLARATIONS)
-    messages = [
+    messages: list[dict[str, Any]] = [
         {"role": "system", "content": [{"type": "text", "text": adapted}]},
-        {"role": "user", "content": [{"type": "audio"}]},
     ]
+    for turn in history or ():
+        role = str(turn.get("role", "")).strip()
+        content = str(turn.get("content", "")).strip()
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": [{"type": "text", "text": content}]})
+    messages.append({"role": "user", "content": [{"type": "audio"}]})
     prompt_text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
     reserved: dict[str, int] = {}
     if wait_token != STREAM_WAIT_TOKEN:
@@ -805,6 +811,7 @@ def build_stream_sequence(
     mm_token_type_ids: list[int] = [0] * len(prefix_ids)
     tick_positions: list[int] = []
 
+    ignore_wait_ticks = {int(t) for t in record.get("ignore_wait_ticks") or ()}
     n_audio_tokens = 0
     for tick_idx in range(n_ticks):
         input_ids.extend([audio_token_id] * audio_tokens_per_tick)
@@ -825,8 +832,12 @@ def build_stream_sequence(
         action_text = action_by_tick.get(tick_idx)
         if not action_text or action_text == "<wait>":
             input_ids.append(wait_token_id)
-            labels.append(wait_token_id)
-            loss_weights.append(wait_weight)
+            if tick_idx in ignore_wait_ticks:
+                labels.append(LABEL_IGNORE_INDEX)
+                loss_weights.append(0.0)
+            else:
+                labels.append(wait_token_id)
+                loss_weights.append(wait_weight)
             mm_token_type_ids.append(0)
         else:
             if say_token_id is not None and action_text.startswith(STREAM_SAY_TOKEN):
@@ -997,23 +1008,33 @@ def compute_audio_stream_weighted_loss(
     wait_id: int,
     wait_weight: float,
     action_weight: float,
+    decision_weight: float | None = None,
+    decision_token_ids: Sequence[int] = (),
 ) -> torch.Tensor:
-    """Chunked fp32 weighted causal-LM loss weighting wait-tick ``.`` tokens differently from actions.
+    """Chunked fp32 weighted causal-LM loss weighting wait ticks, decision tokens, and payload tokens.
 
-    A wait-tick ``.`` is uniquely identified from ``labels`` alone because it immediately follows a masked
-    audio or background token (``labels[:, :-1] == LABEL_IGNORE_INDEX``), whereas a sentence-ending ``.``
-    inside ``<say>`` follows a supervised token.
+    Divides by the count of supervised tokens (``valid.sum()``) rather than ``weights.sum()`` so that
+    wait-only clips with ``batch_size=1`` keep their exact ``wait_weight`` scale instead of cancelling
+    ``wait_weight / wait_weight = 1.0``.
     """
     logps, valid = token_logprobs(logits, labels)
     shift_labels = labels[:, 1:]
     prev_labels = labels[:, :-1]
-    is_wait = valid & (shift_labels == wait_id) & (prev_labels == LABEL_IGNORE_INDEX)
+    at_boundary = valid & (prev_labels == LABEL_IGNORE_INDEX)
+    is_wait = at_boundary & (shift_labels == wait_id)
     weights = torch.where(
         is_wait,
         logps.new_tensor(wait_weight, dtype=torch.float32),
         logps.new_tensor(action_weight, dtype=torch.float32),
-    ) * valid.to(dtype=torch.float32)
-    return (-logps * weights).sum() / weights.sum().clamp_min(1e-6)
+    )
+    if decision_weight is not None and decision_token_ids:
+        is_decision = torch.zeros_like(is_wait)
+        for tok_id in decision_token_ids:
+            is_decision = is_decision | (shift_labels == int(tok_id))
+        is_decision = at_boundary & is_decision & (~is_wait)
+        weights = torch.where(is_decision, logps.new_tensor(decision_weight, dtype=torch.float32), weights)
+    weights = weights * valid.to(dtype=torch.float32)
+    return (-logps * weights).sum() / valid.to(dtype=torch.float32).sum().clamp_min(1.0)
 
 
 def build_audio_stream_loss_fn(
@@ -1021,6 +1042,8 @@ def build_audio_stream_loss_fn(
     wait_id: int,
     wait_weight: float,
     action_weight: float,
+    decision_weight: float | None = None,
+    decision_token_ids: Sequence[int] = (),
 ) -> Callable[..., torch.Tensor]:
     """Build a ``compute_loss_func`` callback compatible with unmodified :class:`DistributedSFTTrainer`."""
 
@@ -1033,6 +1056,8 @@ def build_audio_stream_loss_fn(
             wait_id=wait_id,
             wait_weight=wait_weight,
             action_weight=action_weight,
+            decision_weight=decision_weight,
+            decision_token_ids=decision_token_ids,
         )
 
     return _compute_loss

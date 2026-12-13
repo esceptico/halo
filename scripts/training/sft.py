@@ -15,6 +15,7 @@ from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.configs.sft import TREE_PACKING_FIELDS, SFTScriptArguments
 from halo.data.audio_stream import (
+    CALL_OPEN,
     STREAM_WAIT_TOKEN,
     AudioStreamDataset,
     build_audio_stream_loss_fn,
@@ -570,10 +571,19 @@ def main():
             wait_token=args.audio_stream_wait_token,
             say_token=args.audio_stream_say_token,
         )
+        decision_ids: list[int] = []
+        if args.audio_stream_decision_weight != args.audio_stream_action_weight:
+            if collator.say_token_id is not None:
+                decision_ids.append(collator.say_token_id)
+            vocab = processing_class.tokenizer.get_vocab()
+            if CALL_OPEN in vocab:
+                decision_ids.append(int(vocab[CALL_OPEN]))
         compute_loss_func = build_audio_stream_loss_fn(
             wait_id=collator.wait_id,
             wait_weight=args.audio_stream_wait_weight,
             action_weight=args.audio_stream_action_weight,
+            decision_weight=args.audio_stream_decision_weight if decision_ids else None,
+            decision_token_ids=decision_ids,
         )
     elif is_vlm:
         train_dataset, eval_dataset, generate_dataset, collator = _prepare_vlm_data(

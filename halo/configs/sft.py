@@ -310,6 +310,7 @@ _TOKEN_RUN_INERT_FIELDS = (
     "audio_stream_mode",
     "audio_stream_wait_weight",
     "audio_stream_action_weight",
+    "audio_stream_decision_weight",
     "audio_stream_wait_token",
     "audio_stream_say_token",
     "audio_stream_train_special_tokens",
@@ -337,6 +338,13 @@ class AudioStreamArguments(ValidatedConfig):
     audio_stream_action_weight: float = field(
         default=1.0,
         metadata={"help": "Per-token cross-entropy weight on action and text-replay tokens when audio_stream_mode is on."},
+    )
+    audio_stream_decision_weight: float = field(
+        default=1.0,
+        metadata={
+            "help": "Per-token cross-entropy weight on boundary decision tokens (<unused1>, <|tool_call>) "
+            "immediately following masked audio when audio_stream_mode is on."
+        },
     )
     audio_stream_wait_token: str = field(
         default=".",
@@ -380,6 +388,7 @@ class AudioStreamArguments(ValidatedConfig):
             gt=0,
             audio_stream_wait_weight=self.audio_stream_wait_weight,
             audio_stream_action_weight=self.audio_stream_action_weight,
+            audio_stream_decision_weight=self.audio_stream_decision_weight,
         )
         require_text(
             owner,
@@ -396,6 +405,7 @@ class AudioStreamArguments(ValidatedConfig):
                 self,
                 "audio_stream_wait_weight",
                 "audio_stream_action_weight",
+                "audio_stream_decision_weight",
                 "audio_stream_wait_token",
                 "audio_stream_say_token",
                 "audio_stream_train_special_tokens",

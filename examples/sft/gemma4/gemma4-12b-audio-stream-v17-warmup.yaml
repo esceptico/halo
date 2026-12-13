@@ -1,0 +1,60 @@
+# Gemma-4 12B — v17 Real-Human Stage 0 reserved-token embedding warmup (<unused0> wait, <unused1> say).
+# Uses FIXED uncancelled weighted loss + boundary decision weighting on real-human halo_audio_v17_human.
+# Launch (ONLY after review): python scripts/training/sft.py examples/sft/gemma4/gemma4-12b-audio-stream-v17-warmup.yaml
+
+# --- Model ---
+model_name_or_path: google/gemma-4-12B-it
+model_revision: 43c9d014b231474fa7212dbb48a762566c2b255d
+moe_balancing: none
+
+# --- Dataset ---
+dataset:
+- /mnt/data/halo_audio_v17_human/train_sft.jsonl
+- /mnt/data/halo_audio_v17_human/plain_general_anchors.jsonl
+audio_stream_mode: true
+audio_stream_wait_weight: 0.10
+audio_stream_action_weight: 1.0
+audio_stream_decision_weight: 3.0
+audio_stream_wait_token: "<unused0>"
+audio_stream_say_token: "<unused1>"
+audio_stream_train_special_tokens: true
+audio_stream_warmup_tokens_only: true
+dataset_num_proc: 1
+max_length: 4096
+packing: false
+
+# --- Precision & kernels ---
+bf16: true
+attn_implementation: sdpa
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+# --- Training hyperparameters ---
+max_steps: 100
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+learning_rate: 1.0e-3
+lr_scheduler_type: cosine
+warmup_steps: 5
+weight_decay: 0.0
+max_grad_norm: 1.0
+optim: adamw_torch
+seed: 42
+
+# --- Memory ---
+use_liger_kernel: false
+remove_unused_columns: false
+dataloader_num_workers: 4
+dataloader_pin_memory: true
+
+# --- Checkpointing & logging ---
+eval_strategy: "no"
+save_strategy: steps
+save_steps: 100
+save_total_limit: 1
+save_only_model: true
+output_dir: /mnt/data/halo_audio_v17_human/checkpoints/gemma4-12b-audio-v17-warmup
+logging_steps: 10
+logging_first_step: true
+report_to: none

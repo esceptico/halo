@@ -49,6 +49,8 @@ V14_WARMUP_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v14-warmup.yaml
 V14_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v14-sft.yaml"
 V15_WARMUP_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v15-warmup.yaml"
 V15_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v15-sft.yaml"
+V17_WARMUP_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v17-warmup.yaml"
+V17_SFT_CONFIG = "examples/sft/gemma4/gemma4-12b-audio-stream-v17-sft.yaml"
 PLAIN_ANCHORS_PATH = "/mnt/data/halo_audio_v4/plain_general_anchors.jsonl"
 
 app = modal.App("halo-audio-native")
@@ -109,6 +111,7 @@ def verify_cpu() -> dict[str, Any]:
                 "    'examples/sft/gemma4/gemma4-12b-audio-stream-v13-sft.yaml',\n"
                 f"    '{V14_WARMUP_CONFIG}', '{V14_SFT_CONFIG}',\n"
                 f"    '{V15_WARMUP_CONFIG}', '{V15_SFT_CONFIG}',\n"
+                f"    '{V17_WARMUP_CONFIG}', '{V17_SFT_CONFIG}',\n"
                 "):\n"
                 "    sys.argv = ['sft.py', cfg, '--use_cpu=true', '--bf16=false']\n"
                 "    p = HaloArgumentParser((SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments))\n"
@@ -1123,6 +1126,53 @@ def train_v15_sft(max_steps: int = -1, resume_warmup: bool = False) -> dict[str,
     return {"status": "ok", "configs": configs, "ephemeral": max_steps > 0}
 
 
+@app.function(
+    image=halo_image,
+    gpu=["H100", "H200"],
+    memory=65536,
+    volumes={"/mnt/hf": hf_volume, "/mnt/data": data_volume},
+    secrets=[hf_secret],
+    timeout=14400,
+)
+def train_v17_sft(
+    warmup_dir: str = "/mnt/data/halo_audio_v17_human/checkpoints/gemma4-12b-audio-v17-warmup",
+    output_dir: str = "/mnt/data/halo_audio_v17_human/checkpoints/gemma4-12b-audio-v17-sft",
+    max_steps: int = -1,
+    seed: int = 42,
+    skip_warmup: bool = False,
+) -> dict[str, Any]:
+    """Run v17 Real-Human Stage 0 warmup + Stage 1 LoRA SFT with fixed uncancelled loss + decision weighting."""
+    t0 = time.time()
+    Path("/tmp/hf_datasets").mkdir(parents=True, exist_ok=True)
+    Path("/tmp/halo_tmp").mkdir(parents=True, exist_ok=True)
+    if not skip_warmup:
+        _run_cmd(
+            [
+                "python",
+                "scripts/training/sft.py",
+                V17_WARMUP_CONFIG,
+                f"--output_dir={warmup_dir}",
+                f"--seed={seed}",
+                "--overwrite_output_dir=true",
+            ]
+        )
+        data_volume.commit()
+    cmd = [
+        "python",
+        "scripts/training/sft.py",
+        V17_SFT_CONFIG,
+        f"--audio_stream_base_adapter_path={warmup_dir}",
+        f"--output_dir={output_dir}",
+        f"--seed={seed}",
+        "--overwrite_output_dir=true",
+    ]
+    if max_steps > 0:
+        cmd.append(f"--max_steps={max_steps}")
+    _run_cmd(cmd)
+    data_volume.commit()
+    return {"status": "ok", "warmup_dir": warmup_dir, "output_dir": output_dir, "seed": seed, "wall_s": round(time.time() - t0, 1)}
+
+
 @app.local_entrypoint()
 def main(
     action: str = "verify",
@@ -1205,6 +1255,11 @@ def main(
         if output_dir:
             kw_14["output_dir"] = output_dir
         print(train_v14_sft.remote(**kw_14), flush=True)
+    elif action == "v17_sft":
+        kw_17: dict[str, Any] = {"max_steps": max_steps}
+        if output_dir:
+            kw_17["output_dir"] = output_dir
+        print(train_v17_sft.remote(**kw_17), flush=True)
     elif action == "sft":
         kwargs: dict[str, Any] = {
             "max_steps": max_steps,

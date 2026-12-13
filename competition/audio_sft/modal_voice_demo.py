@@ -1,7 +1,8 @@
 """Streaming voice demo for the v14 Gemma adapter.
 
 Every 200 ms Gemma can wait, speak or delegate. The app owns cancellation and presents the
-worker's reply at the next opening. The worker has no search or account access.
+worker's reply at the next opening. The worker uses live web search for public lookups and has no
+private account access.
 
 Deploy with `modal deploy competition/audio_sft/modal_voice_demo.py`.
 """
@@ -12,8 +13,10 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import time
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +38,7 @@ from competition.audio_sft.voice_session import (
     WAIT_TOKEN,
     History,
     VoiceSession,
+    clean_result,
     decode_action,
 )
 
@@ -51,7 +55,7 @@ PRESET_EXAMPLES: dict[str, dict[str, Any]] = {
     "delegate_seattle_flat": {
         "id": "delegate_seattle_flat",
         "label": "Delegate: Find Seattle Flat (16s)",
-        "desc": "The speaker asks for Seattle apartments. The worker can explain its limits or suggest a search.",
+        "desc": "The speaker asks for Seattle apartments. The background worker searches the web and replies at the next quiet opening.",
         "wav_path": "/mnt/data/halo_audio_v12_v2/wavs/orpheus/v12v2_ht_eval_eval_seattle_flat.wav",
         "system_prompt": DEFAULT_SYSTEM_PROMPT,
         "bg": [],
@@ -115,32 +119,31 @@ def _demo_secrets() -> modal.Secret:
     return modal.Secret.from_dict(creds)
 
 
-async def _run_delegate(query: str, history: History, supersedes: str | None) -> str:
-    """Call a real external LLM asynchronously behind call:delegate{query} without blocking the 200 ms loop."""
-    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
-    if openrouter_key:
-        url = "https://openrouter.ai/api/v1/chat/completions"
-        api_key = openrouter_key
-        model_name = os.getenv("HALO_DELEGATE_MODEL", "openai/gpt-4.1-mini")
-    elif openai_key:
-        url = "https://api.openai.com/v1/chat/completions"
-        api_key = openai_key
-        model_name = os.getenv("HALO_DELEGATE_MODEL", "gpt-4.1-mini")
-    else:
-        raise ConnectionError("No worker API key configured.")
+DELEGATE_SYSTEM_PROMPT = (
+    "You are the asynchronous background worker for a real-time voice assistant. "
+    "Answer public lookups (apartments, hotels, weather, prices, news, flights, comparisons, facts) "
+    "using live web search in 1 or 2 short, plain spoken sentences (under 40 words total) "
+    "with 2 or 3 concrete names, numbers, or prices. "
+    "Write plain spoken prose only: no markdown, links, URLs, bracketed citations, bullet lists, or emojis. "
+    "Only say you lack access when asked to read or act on private personal accounts "
+    "(such as email inbox, personal calendar, Slack, or private reservations)."
+)
 
-    messages: list[dict[str, str]] = [
-        {
-            "role": "system",
-            "content": (
-                "Write a brief answer for the user, in one or two spoken sentences. "
-                "You have no tools, account access or live data. Say so when needed. "
-                "Never invent a lookup, a live fact, a cancellation or completion of an external action. "
-                "Do not use markdown, bullet lists, or emojis."
-            ),
-        }
-    ]
+_PAREN_MD_LINKS_RE = re.compile(r"\s*\(\s*\[[^\]]*\]\(https?://[^)]+\)(?:\s*,\s*\[[^\]]*\]\(https?://[^)]+\))*\s*\)")
+_MD_DOMAIN_LINK_RE = re.compile(r"\s*\[[a-z0-9.-]+\.[a-z]{2,}\]\(https?://[^)]+\)", re.IGNORECASE)
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(https?://[^)]+\)")
+_BRACKET_DOMAINS_RE = re.compile(
+    r"(?:\s*,?\s*\[[a-z0-9.-]+\.[a-z]{2,}(?:\s*,\s*[a-z0-9.-]+\.[a-z]{2,})*\])+", re.IGNORECASE
+)
+_ANGLE_URL_RE = re.compile(r"<https?://[^>]+>")
+_BARE_URL_RE = re.compile(r"https?://\S+")
+_UNDER_LT_RE = re.compile(r"(?:\bunder\s+)?<\s*(\$?\d)")
+_EMPTY_PARENS_RE = re.compile(r"\(\s*[,;]*\s*\)")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([.,!?;:])")
+
+
+def _build_delegate_messages(query: str, history: History, supersedes: str | None) -> list[dict[str, str]]:
+    messages: list[dict[str, str]] = [{"role": "system", "content": DELEGATE_SYSTEM_PROMPT}]
     for prev_q, prev_a in history[-3:]:
         messages.append({"role": "user", "content": prev_q})
         messages.append({"role": "assistant", "content": prev_a})
@@ -150,23 +153,148 @@ async def _run_delegate(query: str, history: History, supersedes: str | None) ->
             f"Current request (answer this one only): {query}"
         )
     messages.append({"role": "user", "content": query})
+    return messages
 
-    body = {"model": model_name, "messages": messages, "max_tokens": 140, "temperature": 0.2}
-    try:
-        async with (
-            aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as client,
-            client.post(url, json=body, headers={"Authorization": f"Bearer {api_key}"}) as response,
-        ):
-            response.raise_for_status()
-            payload = await response.json()
-        choice = payload["choices"][0]
-        if choice["finish_reason"] != "stop":
-            raise ValueError("Incomplete worker reply")
-        return choice["message"]["content"]
-    except TimeoutError as exc:
-        raise TimeoutError("The worker timed out.") from exc
-    except (aiohttp.ClientError, KeyError, IndexError, TypeError, ValueError) as exc:
-        raise ConnectionError("The worker did not return a complete answer.") from exc
+
+def _sanitize_spoken_answer(text: str) -> str:
+    """Normalize web-search output into plain spoken text that passes clean_result()."""
+    cleaned = _PAREN_MD_LINKS_RE.sub("", text)
+    cleaned = _MD_DOMAIN_LINK_RE.sub("", cleaned)
+    cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
+    cleaned = _BRACKET_DOMAINS_RE.sub("", cleaned)
+    cleaned = _ANGLE_URL_RE.sub("", cleaned)
+    cleaned = _BARE_URL_RE.sub("", cleaned)
+    cleaned = cleaned.replace("**", "").replace("`", "")
+    cleaned = _UNDER_LT_RE.sub(r"under \1", cleaned)
+    cleaned = _EMPTY_PARENS_RE.sub("", cleaned)
+    cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > 600:
+        head = cleaned[:600]
+        cut = max(head.rfind(". "), head.rfind("! "), head.rfind("? "))
+        if cut >= 120:
+            cleaned = head[: cut + 1]
+        else:
+            cut = head.rfind(" ", 0, 597)
+            cleaned = (head[:cut] if cut > 0 else head[:597]).rstrip(".,;:") + "..."
+    if not cleaned or cleaned.endswith(":"):
+        raise ValueError("Empty or truncated worker reply")
+    return clean_result(cleaned)
+
+
+def _extract_chat_completion_text(payload: dict[str, Any]) -> str:
+    choice = payload["choices"][0]
+    if choice.get("finish_reason") not in ("stop", "end_turn", None):
+        raise ValueError("Incomplete worker reply")
+    content = choice["message"]["content"]
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Empty worker reply")
+    return _sanitize_spoken_answer(content)
+
+
+def _extract_openai_responses_text(payload: dict[str, Any]) -> str:
+    if payload.get("status") not in (None, "completed"):
+        raise ValueError("Incomplete worker reply")
+    output_text = payload.get("output_text")
+    if isinstance(output_text, str) and output_text.strip():
+        return _sanitize_spoken_answer(output_text)
+    chunks: list[str] = []
+    for item in payload.get("output", []):
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        for part in item.get("content", []):
+            if isinstance(part, dict) and part.get("type") == "output_text":
+                text = part.get("text")
+                if isinstance(text, str) and text.strip():
+                    chunks.append(text.strip())
+    if not chunks:
+        raise ValueError("Empty worker reply")
+    return _sanitize_spoken_answer(" ".join(chunks))
+
+
+def _delegate_attempts(
+    messages: list[dict[str, str]],
+) -> tuple[dict[str, str], list[tuple[str, dict[str, Any], Callable[[dict[str, Any]], str]]]]:
+    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if openrouter_key:
+        raw_model = os.getenv("HALO_DELEGATE_MODEL", "openai/gpt-4.1-mini").strip() or "openai/gpt-4.1-mini"
+        base_model = raw_model[:-7] if raw_model.endswith(":online") else raw_model
+        url = "https://openrouter.ai/api/v1/chat/completions"
+        headers = {"Authorization": f"Bearer {openrouter_key}"}
+        attempts = [
+            (
+                url,
+                {
+                    "model": base_model,
+                    "plugins": [{"id": "web", "engine": "exa", "max_results": 3}],
+                    "messages": messages,
+                    "max_tokens": 256,
+                    "temperature": 0.2,
+                },
+                _extract_chat_completion_text,
+            ),
+            (
+                url,
+                {
+                    "model": base_model,
+                    "messages": messages,
+                    "max_tokens": 256,
+                    "temperature": 0.2,
+                },
+                _extract_chat_completion_text,
+            ),
+        ]
+        return headers, attempts
+    if openai_key:
+        base_model = os.getenv("HALO_DELEGATE_MODEL", "gpt-4.1-mini").strip() or "gpt-4.1-mini"
+        headers = {"Authorization": f"Bearer {openai_key}"}
+        attempts = [
+            (
+                "https://api.openai.com/v1/responses",
+                {
+                    "model": base_model,
+                    "instructions": DELEGATE_SYSTEM_PROMPT,
+                    "input": messages[1:],
+                    "tools": [{"type": "web_search_preview"}],
+                    "max_output_tokens": 256,
+                    "temperature": 0.2,
+                },
+                _extract_openai_responses_text,
+            ),
+            (
+                "https://api.openai.com/v1/chat/completions",
+                {
+                    "model": base_model,
+                    "messages": messages,
+                    "max_tokens": 256,
+                    "temperature": 0.2,
+                },
+                _extract_chat_completion_text,
+            ),
+        ]
+        return headers, attempts
+    raise ConnectionError("No worker API key configured.")
+
+
+async def _run_delegate(query: str, history: History, supersedes: str | None) -> str:
+    """Call a live web-search LLM asynchronously behind call:delegate{query} without blocking the 200 ms loop."""
+    messages = _build_delegate_messages(query, history, supersedes)
+    headers, attempts = _delegate_attempts(messages)
+
+    last_exc: Exception | None = None
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as client:
+        for url, body, extract in attempts:
+            try:
+                async with client.post(url, json=body, headers=headers) as response:
+                    response.raise_for_status()
+                    payload = await response.json()
+                return extract(payload)
+            except (TimeoutError, aiohttp.ClientError, KeyError, IndexError, TypeError, ValueError) as exc:
+                last_exc = exc
+    if isinstance(last_exc, TimeoutError):
+        raise TimeoutError("The worker timed out.") from last_exc
+    raise ConnectionError("The worker did not return a complete answer.") from last_exc
 
 
 demo_image = mount_source(voice_image.pip_install("fastapi", "uvicorn[standard]", "websockets"))
@@ -316,7 +444,7 @@ HTML_PAGE = r"""<!doctype html>
       <li>Pause midway through a question and check whether the assistant waits for you to finish.</li>
       <li>To stop a job reliably, select it and click <b>Cancel request</b>. The model can miss spoken cancellations.</li>
       <li><b>Hold worker replies</b> keeps finished answers queued. Uncheck it to release them when the conversation is quiet.</li>
-      <li>The worker can compare or plan. It has no live tools or account access. Cancelling stops the local request and discards its answer.</li>
+      <li>The worker uses live web search for public lookups, comparisons, and planning, and has no access to your private accounts. Cancelling stops the local request and discards its answer.</li>
     </ul>
   </div>
 </div>
@@ -1174,6 +1302,7 @@ class VoiceStreamServer:
                 "say_token": SAY_TOKEN,
                 "tick_ms": 200,
                 "delegate_enabled": True,
+                "delegate_web_search": True,
                 "delegate_llm_configured": bool(
                     os.getenv("OPENROUTER_API_KEY", "").strip() or os.getenv("OPENAI_API_KEY", "").strip()
                 ),

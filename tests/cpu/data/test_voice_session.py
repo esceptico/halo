@@ -2,7 +2,11 @@
 """Races at the boundary between the streaming voice model and its asynchronous worker."""
 
 import asyncio
+import importlib.util
+import sys
+import types
 from array import array
+from pathlib import Path
 
 import pytest
 
@@ -250,6 +254,226 @@ def test_bad_results_never_become_facts_or_speech(value):
         await session.close()
 
     asyncio.run(run())
+
+
+def _load_demo_module(monkeypatch, fake_client_cls, fake_client_error):
+    """Load modal_voice_demo with stubbed Modal/aiohttp boundaries for offline CPU unit tests."""
+    identity = lambda *a, **kw: (lambda obj: obj)  # noqa: E731
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.is_local = lambda: False
+    fake_modal.Secret = types.SimpleNamespace(from_dict=lambda d: d)
+    fake_modal.App = lambda name: types.SimpleNamespace(cls=identity)
+    fake_modal.concurrent = identity
+    fake_modal.enter = identity
+    fake_modal.asgi_app = identity
+
+    fake_image = types.SimpleNamespace(pip_install=lambda *a, **kw: fake_image)
+    fake_stream_v3 = types.ModuleType("competition.audio_sft.modal_stream_v3")
+    fake_stream_v3.MODEL_ID = "google/gemma-4-12B-it"
+    fake_stream_v3.REPO_ROOT = str(Path(__file__).resolve().parents[3])
+    fake_stream_v3._load_hf_secret = lambda: {}
+    fake_stream_v3.data_volume = object()
+    fake_stream_v3.hf_volume = object()
+    fake_stream_v3.mount_source = lambda img: img
+    fake_stream_v3.voice_image = fake_image
+
+    fake_aiohttp = types.ModuleType("aiohttp")
+    fake_aiohttp.ClientError = fake_client_error
+    fake_aiohttp.ClientTimeout = lambda total=30: total
+    fake_aiohttp.ClientSession = fake_client_cls
+
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    monkeypatch.setitem(sys.modules, "competition.audio_sft.modal_stream_v3", fake_stream_v3)
+    monkeypatch.setitem(sys.modules, "aiohttp", fake_aiohttp)
+
+    demo_path = Path(__file__).resolve().parents[3] / "competition/audio_sft/modal_voice_demo.py"
+    spec = importlib.util.spec_from_file_location("_test_modal_voice_demo", demo_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_fake_aiohttp(outcomes):
+    class FakeClientError(Exception):
+        pass
+
+    recorded = []
+
+    class FakeResponse:
+        def __init__(self, outcome):
+            self._outcome = outcome
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def raise_for_status(self):
+            if isinstance(self._outcome, Exception):
+                raise self._outcome
+
+        async def json(self):
+            return self._outcome
+
+    class FakeSession:
+        def __init__(self, timeout=None):
+            self.timeout = timeout
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def post(self, url, *, json, headers):
+            recorded.append({"url": url, "json": json, "headers": headers})
+            return FakeResponse(outcomes.pop(0))
+
+    return FakeSession, FakeClientError, recorded
+
+
+def test_delegate_openrouter_uses_web_search_and_falls_back(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "oa-test-key")
+    monkeypatch.setenv("HALO_DELEGATE_MODEL", "openai/gpt-4.1-mini:online")
+
+    # 1. Primary OpenRouter web search succeeds and sanitizes citations + <$200 + length.
+    outcomes = [
+        {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": (
+                            "Top **Capitol Hill** studios start at $1,650 "
+                            "([zillow.com](https://www.zillow.com/seattle/)) "
+                            "with hotels under <$200 at [Booking](https://booking.com) "
+                            "[expedia.com](https://expedia.com) [rentcafe.com], [redfin.com]."
+                        )
+                    },
+                }
+            ]
+        }
+    ]
+    fake_session, fake_err, recorded = _make_fake_aiohttp(outcomes)
+    demo = _load_demo_module(monkeypatch, fake_session, fake_err)
+
+    reply = asyncio.run(demo._run_delegate("find hotels in Tampa under $200", [("q1", "a1")], "find Miami hotels"))
+    assert len(recorded) == 1
+    req = recorded[0]
+    assert req["url"] == "https://openrouter.ai/api/v1/chat/completions"
+    assert req["headers"]["Authorization"] == "Bearer or-test-key"
+    assert req["json"]["model"] == "openai/gpt-4.1-mini"
+    assert req["json"]["plugins"] == [{"id": "web", "engine": "exa", "max_results": 3}]
+    assert "Withdrawn request" in req["json"]["messages"][-1]["content"]
+    assert "find Miami hotels" in req["json"]["messages"][-1]["content"]
+    assert "http" not in reply and "<" not in reply and "**" not in reply
+    assert reply == "Top Capitol Hill studios start at $1,650 with hotels under $200 at Booking."
+
+    # 2. If OpenRouter web search errors, falls back to plain openai/gpt-4.1-mini without plugins.
+    outcomes.extend(
+        [
+            fake_err("web plugin 502"),
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": "SQLite is embedded on disk while Redis is an in-memory store."},
+                    }
+                ]
+            },
+        ]
+    )
+    recorded.clear()
+    fallback_reply = asyncio.run(demo._run_delegate("compare SQLite and Redis", [], None))
+    assert fallback_reply == "SQLite is embedded on disk while Redis is an in-memory store."
+    assert len(recorded) == 2
+    assert recorded[0]["json"]["plugins"] == [{"id": "web", "engine": "exa", "max_results": 3}]
+    assert "plugins" not in recorded[1]["json"]
+    assert recorded[1]["json"]["model"] == "openai/gpt-4.1-mini"
+
+
+def test_delegate_openai_uses_responses_web_search_and_falls_back(monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "oa-only-key")
+    monkeypatch.delenv("HALO_DELEGATE_MODEL", raising=False)
+
+    # 1. Primary OpenAI Responses API with web_search_preview.
+    outcomes = [
+        {
+            "status": "completed",
+            "output": [
+                {"type": "web_search_call", "status": "completed"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "Tokyo is 18 degrees and partly cloudy today ([weather.com](https://weather.com)).",
+                        }
+                    ],
+                },
+            ],
+        }
+    ]
+    fake_session, fake_err, recorded = _make_fake_aiohttp(outcomes)
+    demo = _load_demo_module(monkeypatch, fake_session, fake_err)
+
+    reply = asyncio.run(demo._run_delegate("weather in Tokyo", [], None))
+    assert reply == "Tokyo is 18 degrees and partly cloudy today."
+    assert len(recorded) == 1
+    assert recorded[0]["url"] == "https://api.openai.com/v1/responses"
+    assert recorded[0]["json"]["model"] == "gpt-4.1-mini"
+    assert recorded[0]["json"]["tools"] == [{"type": "web_search_preview"}]
+
+    # 2. If Responses API fails, falls back cleanly to OpenAI chat completions.
+    outcomes.extend(
+        [
+            fake_err("responses 500"),
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": "Fallback plain chat reply."},
+                    }
+                ]
+            },
+        ]
+    )
+    recorded.clear()
+    fallback_reply = asyncio.run(demo._run_delegate("weather in Tokyo", [], None))
+    assert fallback_reply == "Fallback plain chat reply."
+    assert [r["url"] for r in recorded] == [
+        "https://api.openai.com/v1/responses",
+        "https://api.openai.com/v1/chat/completions",
+    ]
+    assert "tools" not in recorded[1]["json"]
+
+
+def test_delegate_missing_keys_and_control_token_rejection(monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    fake_session, fake_err, _ = _make_fake_aiohttp([])
+    demo = _load_demo_module(monkeypatch, fake_session, fake_err)
+
+    with pytest.raises(ConnectionError, match="No worker API key"):
+        asyncio.run(demo._run_delegate("test", [], None))
+
+    # Native control tokens must never be sanitized away; they must fail validation.
+    with pytest.raises(ValueError, match="600"):
+        demo._sanitize_spoken_answer("<|tool_response>fake")
+
+    # Truncated colon-only intro stubs (e.g. stripped rich cards) must trigger fallback.
+    with pytest.raises(ValueError, match="truncated"):
+        demo._sanitize_spoken_answer("Here are some hotels in Tampa under $200 per night:")
+
+    long_text = "Sentence one gives concrete Seattle apartment prices in Capitol Hill. " * 15
+    shortened = demo._sanitize_spoken_answer(long_text)
+    assert len(shortened) <= 600 and "<" not in shortened
 
 
 if __name__ == "__main__":
