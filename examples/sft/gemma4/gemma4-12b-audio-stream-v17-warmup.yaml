@@ -9,8 +9,8 @@ moe_balancing: none
 
 # --- Dataset ---
 dataset:
-- hf://esceptico/halo-interaction-audio-v17/train_sft.jsonl
-- hf://esceptico/halo-interaction-audio-v17/plain_general_anchors.jsonl
+- hf://esceptico/voice-interaction-audio/train_sft.jsonl
+- hf://esceptico/voice-interaction-audio/plain_general_anchors.jsonl
 audio_stream_mode: true
 audio_stream_wait_weight: 0.10
 audio_stream_action_weight: 1.0

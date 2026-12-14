@@ -13,7 +13,7 @@ Usage inside stock Halo Docker:
   # Fine-tuned adapter (public HuggingFace repo ID or local directory with warmup/ and sft/)
   python competition/audio_sft/eval_holistic_local.py \
     --tag v17_sft \
-    --adapter esceptico/gemma-4-12b-halo-interaction-v17 \
+    --adapter esceptico/gemma-4-12b-voice-interaction \
     --out /tmp/eval_v17.json
 """
 

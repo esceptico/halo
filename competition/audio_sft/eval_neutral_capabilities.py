@@ -9,7 +9,7 @@ Usage:
   # Fine-tuned adapter (public HuggingFace repo ID or local path)
   python competition/audio_sft/eval_neutral_capabilities.py \
     --tag v17_sft \
-    --adapter esceptico/gemma-4-12b-halo-interaction-v17 \
+    --adapter esceptico/gemma-4-12b-voice-interaction \
     --out /tmp/neutral_v17.json
 """
 
