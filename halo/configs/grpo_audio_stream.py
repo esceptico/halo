@@ -33,8 +33,20 @@ class AudioStreamGRPOScriptArguments(VisionTrainingArguments, CommonScriptArgume
         metadata={"help": "GRPO group size G: on-policy streaming rollouts sampled per audio clip."},
     )
     rollout_temperature: float = field(
-        default=0.85,
-        metadata={"help": "Unified sampling temperature applied during rollout and log-prob ratio evaluation."},
+        default=0.90,
+        metadata={"help": "Decision-token sampling temperature on positive clips."},
+    )
+    neg_rollout_temperature: float = field(
+        default=1.45,
+        metadata={"help": "Higher decision-token sampling temperature on negative/pause clips to prevent std=0 skips."},
+    )
+    action_projected: bool = field(
+        default=True,
+        metadata={"help": "ASPIRin/DuplexPO mode: apply GRPO gradients only to the 1 decision token per tick; decode text greedily."},
+    )
+    use_semantic_judge: bool = field(
+        default=True,
+        metadata={"help": "Add holistic LLM semantic score in [-0.40, +0.40] for positive rollouts (zero regex/stopwords)."},
     )
     max_new_tokens_per_tick: int = field(
         default=64,

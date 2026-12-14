@@ -237,9 +237,9 @@ def _rollout_with_probs(
         AUDIO_TOKEN_ID,
         AUDIO_TOKENS_PER_TICK,
         build_stream_prefix_ids,
-        parse_stream_actions,
         resolve_dpo_decision_ids,
     )
+    from halo.data.audio_stream_rewards import parse_stream_actions
 
     device = next(model.parameters()).device
     fe = processor.feature_extractor

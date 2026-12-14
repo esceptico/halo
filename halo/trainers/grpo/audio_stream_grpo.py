@@ -30,6 +30,7 @@ from halo.data.audio_stream import (
 )
 from halo.data.audio_stream_rewards import (
     ParsedStreamAction,
+    judge_rollout_group_semantic,
     parse_stream_actions,
     score_audio_stream_rollout,
 )
@@ -54,6 +55,7 @@ class StreamRolloutTrajectory:
     actions: list[ParsedStreamAction]
     reward: float
     reward_metrics: dict[str, float]
+    temperature: float = 0.85
 
 
 def compute_audio_stream_grpo_token_loss(
@@ -156,7 +158,10 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
         records: Sequence[Mapping[str, Any]],
         plain_anchor_records: Sequence[Mapping[str, Any]] = (),
         num_generations: int = 4,
-        rollout_temperature: float = 0.85,
+        rollout_temperature: float = 0.90,
+        neg_rollout_temperature: float = 1.45,
+        action_projected: bool = True,
+        use_semantic_judge: bool = True,
         max_new_tokens_per_tick: int = 64,
         clip_epsilon: float = 0.2,
         clip_epsilon_high: float = 0.28,
@@ -180,6 +185,9 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
 
         self.num_generations = num_generations
         self.rollout_temperature = rollout_temperature
+        self.neg_rollout_temperature = neg_rollout_temperature
+        self.action_projected = action_projected
+        self.use_semantic_judge = use_semantic_judge
         self.max_new_tokens_per_tick = max_new_tokens_per_tick
         self.clip_epsilon = clip_epsilon
         self.clip_epsilon_high = clip_epsilon_high
@@ -199,7 +207,7 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
         )
         raw_eos = getattr(self.model.generation_config, "eos_token_id", None) or tok.eos_token_id
         self._eos_ids = set(raw_eos) if isinstance(raw_eos, (list, tuple, set)) else {int(raw_eos)}
-        self._prefix_cache: dict[tuple[str, bool, bool, tuple[str, ...] | None], list[int]] = {}
+        self._prefix_cache: dict[tuple[Any, ...], list[int]] = {}
         if find_peft_model(self.model) is None:
             raise ValueError(
                 "AudioStreamGRPOTrainer requires a PEFT adapter so disable_adapter() recovers the frozen reference."
@@ -211,7 +219,9 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
         native = stream_fmt in (NATIVE_STREAM_FORMAT, SINGLE_TOOL_STREAM_FORMAT)
         raw_decls = record.get("tool_declarations")
         decl_key = tuple(raw_decls) if raw_decls is not None else None
-        key = (str(record["system_prompt"]), native, single_tool, decl_key)
+        raw_hist = record.get("history")
+        hist_key = tuple((str(m.get("role", "")), str(m.get("content", ""))) for m in raw_hist) if raw_hist else None
+        key = (str(record["system_prompt"]), native, single_tool, decl_key, hist_key)
         cached = self._prefix_cache.get(key)
         if cached is None:
             cached = build_stream_prefix_ids(
@@ -220,6 +230,7 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
                 native=native,
                 single_tool=single_tool,
                 tool_declarations=raw_decls if raw_decls is not None else None,
+                history=raw_hist,
                 wait_token=self.wait_token,
                 say_token=self.say_token,
             )
@@ -238,9 +249,22 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
             masks.append(out["input_features_mask"].to(device))
         return feats, masks
 
-    def _sample_next_token(self, logits_1d: torch.Tensor) -> tuple[int, float]:
-        scaled = logits_1d.float() / self.rollout_temperature
+    def _sample_next_token(
+        self,
+        logits_1d: torch.Tensor,
+        *,
+        temperature: float | None = None,
+        decision_only: bool = False,
+    ) -> tuple[int, float]:
+        temp = self.rollout_temperature if temperature is None else temperature
+        scaled = logits_1d.float() / temp
         log_probs = F.log_softmax(scaled, dim=-1)
+        if decision_only and self.action_projected:
+            cand = torch.tensor([self._wait_id, self._say_id, self._call_id], device=logits_1d.device, dtype=torch.long)
+            sub_probs = torch.softmax(scaled[cand], dim=-1)
+            pick = int(torch.multinomial(sub_probs, num_samples=1).item())
+            tok_id = int(cand[pick].item())
+            return tok_id, float(log_probs[tok_id].item())
         probs = torch.exp(log_probs)
         tok_id = int(torch.multinomial(probs, num_samples=1).item())
         return tok_id, float(log_probs[tok_id].item())
@@ -258,6 +282,8 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
         prefix_ids = self._prefix_ids(record)
         n_ticks = len(tick_feats)
         g_size = self.num_generations
+        is_neg = not bool(record.get("events"))
+        eff_temp = self.neg_rollout_temperature if is_neg else self.rollout_temperature
 
         # Per-trajectory mutable buffers
         all_ids: list[list[int]] = [list(prefix_ids) for _ in range(g_size)]
@@ -308,7 +334,7 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
                     sampled_toks: list[int] = []
                     sampled_lps: list[float] = []
                     for g in range(g_size):
-                        tid, lp = self._sample_next_token(logits_g[g])
+                        tid, lp = self._sample_next_token(logits_g[g], temperature=eff_temp, decision_only=True)
                         sampled_toks.append(tid)
                         sampled_lps.append(lp)
 
@@ -399,7 +425,9 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
                                 use_cache=True,
                             )
                             kv = out_t.past_key_values
-                            tid, lp = self._sample_next_token(out_t.logits[0, -1])
+                            tid, lp = self._sample_next_token(
+                                out_t.logits[0, -1], temperature=eff_temp, decision_only=True
+                            )
                             # Guard against runaway babbling rollouts (>8 actions in one <=30s clip)
                             if len(all_actions[g]) >= 8 and tid != self._wait_id:
                                 tid = self._wait_id
@@ -432,6 +460,16 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
             if was_training:
                 model.train()
 
+        sem_scores = (
+            judge_rollout_group_semantic(
+                record,
+                all_actions,
+                say_token=self.say_token,
+                wait_token=self.wait_token,
+            )
+            if self.use_semantic_judge
+            else [0.0] * g_size
+        )
         trajs: list[StreamRolloutTrajectory] = []
         for g in range(g_size):
             reward, r_metrics = score_audio_stream_rollout(
@@ -439,6 +477,7 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
                 all_actions[g],
                 say_token=self.say_token,
                 wait_token=self.wait_token,
+                semantic_score=sem_scores[g],
             )
             trajs.append(
                 StreamRolloutTrajectory(
@@ -450,6 +489,7 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
                     actions=all_actions[g],
                     reward=reward,
                     reward_metrics=r_metrics,
+                    temperature=eff_temp,
                 )
             )
         return trajs
@@ -500,11 +540,17 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
                     use_cache=True,
                 )
                 kv_holder[0] = step_out.past_key_values
-                cur_tok, cur_lp = self._sample_next_token(step_out.logits[0, -1])
+                if self.action_projected:
+                    cur_tok = int(step_out.logits[0, -1].argmax().item())
+                    cur_lp = 0.0
+                    keep_grad = False
+                else:
+                    cur_tok, cur_lp = self._sample_next_token(step_out.logits[0, -1])
+                    keep_grad = True
                 seq_ids.append(cur_tok)
                 seq_mm.append(0)
-                seq_pmask.append(True)
-                seq_weights.append(1.0)
+                seq_pmask.append(keep_grad)
+                seq_weights.append(1.0 if keep_grad else 0.0)
                 seq_rlp.append(cur_lp)
                 if cur_tok == self._nl_id or cur_tok in self._eos_ids:
                     stop_tok = cur_tok
@@ -570,7 +616,8 @@ class AudioStreamGRPOTrainer(DistributedSFTTrainer):
             mask_full = torch.tensor([traj.policy_mask], dtype=torch.bool, device=device)
             labels = labels.masked_fill(~mask_full, LABEL_IGNORE_INDEX)
             # Match rollout's FP32 temperature scaling inside chunked kernel via fp32-scaled logits when temp != 1
-            scaled_logits = logits if abs(self.rollout_temperature - 1.0) < 1e-6 else (logits / self.rollout_temperature)
+            eff_temp = traj.temperature
+            scaled_logits = logits if abs(eff_temp - 1.0) < 1e-6 else (logits / eff_temp)
             lp, _ = token_logprobs(scaled_logits, labels)
             return lp[0]
 
