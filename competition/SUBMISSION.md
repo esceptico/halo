@@ -7,45 +7,53 @@
 - Best-use tracks: `modal`, `openrouter`
 - Team lead: `@esceptico`
 - Public fork branch: `work`
+- Writeup and interactive demo: https://huggingface.co/spaces/esceptico/gemma-4-voice-interaction
+- Model weights: https://huggingface.co/esceptico/gemma-4-12b-voice-interaction
+- Dataset: https://huggingface.co/datasets/esceptico/voice-interaction-audio
 
 ## What changed and why
 
-We fine-tuned `google/gemma-4-12B-it` with Halo into a continuous 200 ms full-duplex voice interaction model with strictly three native actions: `wait` (`<unused0>`), `say` (`<unused1>`), and non-blocking `call:delegate{query:"..."}`.
+Post-trained `google/gemma-4-12B-it` with Halo into a continuous 200 ms voice-to-text interaction model with three native actions: `wait` (`<unused0>`), `say` (`<unused1>`), and non-blocking `call:delegate{query:"..."}`.
 
-Core changes in Halo and the training pipeline:
-- **Loss & collator fixes (`halo/data/audio_stream.py`, `halo/data/collators/audio_stream.py`, `halo/configs/sft.py`, `scripts/training/sft.py`):** fixed `batch_size=1` wait-weight cancellation in `compute_audio_stream_weighted_loss` (dividing by valid token count instead of `weights.sum()`), added boundary `audio_stream_decision_weight` (`3.0`), 1-tick grace masking (`ignore_wait_ticks`), and multi-turn written `history` conditioning.
-- **100% audio-verified real-human dataset (`competition/audio_sft/build_dataset_v17_human.py`):** 1,355 audio clips (72.8% real-human positives from `SLURP`, `MINDS-14`, strided `HeySQuAD_human`; 71.4% real-human negatives from `Smart-Turn v3.2` pauses and 20 unseen `AMI` meetings; 374 verified async/cancel/copilot clips; 144 plain text anchors), with `gpt-6.3-astra` listening natively to every clip (`dur_auc=0.431`, `floor10_auc=0.478`).
-- **Live web-search voice demo (`competition/audio_sft/modal_voice_demo.py`):** per-session mic buffers, 48 kHz AudioWorklet resampler, job-ID cancellation, Silero VAD quiet-window delivery, and OpenRouter/Exa live web search behind `delegate`.
+- Streaming collator and loss fixes (`halo/data/audio_stream.py`, `halo/data/collators/audio_stream.py`, `halo/configs/sft.py`, `scripts/training/sft.py`): packs alternating 200 ms audio frames and action tokens with multi-turn written history in the chat prefix, fixes `batch_size=1` wait-weight cancellation in `compute_audio_stream_weighted_loss`, adds opening decision-token weighting (`3.0`) and 1-tick turn-boundary grace masking, and resolves `hf://` dataset URIs with relative WAV paths.
+- Real-human dataset (`competition/audio_sft/build_dataset_v17_human.py`): 1,355 audio clips (72.8% real-human positives from SLURP, MINDS-14, and strided HeySQuAD; 71.4% real-human negatives from Smart-Turn v3.2 pauses and AMI meetings; 374 async/cancellation traces; 144 plain text anchors), with `gpt-6.3-astra` listening natively to every clip.
+- GRPO ablation (`halo/trainers/grpo/audio_stream_grpo.py`, `halo/data/audio_stream_rewards.py`): reduced Smart-Turn interruptions (`52.5%` to `22.5%`) but made follow-ups too quiet, so we ship the SFT checkpoint (`v17`).
 
 ## Result
 
-Measured on 6 held-out real-human benchmarks (zero regex; `gpt-6.2-sol` structured JSON judge; full JSON logs in `competition/audio_sft/results/`):
+Measured on 6 held-out real-human benchmarks (`gpt-6.2-sol` judge where applicable) plus neutral no-thinking MMLU-200 and GSM8K-100 (JSON logs in `competition/audio_sft/results/`):
 
-- **AsyncVoiceBench (24 real-human async episodes):** tool start recall `0.0% → 100.0%`, cancel recall `0.0% → 33.3%`, follow-up answers `0.0% → 46.6%`, response quality `0.0 → 31.3`, naturalness `0.0 → 50.0`.
-- **VoiceBench human-only (60 clips):** take-turn rate `0.0% → 100.0%`, holistic quality `0.0 → 35.0`.
-- **Audio MultiChallenge (24 multi-turn dialogues):** take-turn rate `0.0% → 54.2%`, atomic rubric pass `0.0% → 28.0%`.
-- **Smart-Turn human (80 clips):** EOT ROC-AUC `50.0 → 74.3`, take-turn rate `0.0% → 67.5%`, false interruption rate `52.5%` (median latency `220 ms`).
-- **AMI unseen meetings (30 clips):** `100.0%` quiet (`0.0` false actions/hr).
-- **General text (16 probes):** `93.75%` (`15/16`, matching base Gemma-4 `15/16`).
+- AsyncVoiceBench (24 episodes): tool start recall `0.0%` to `100.0%`, cancel recall `0.0%` to `33.3%`, follow-up answers `0.0%` to `46.6%`, response quality `0.0` to `31.3`, naturalness `0.0` to `50.0`.
+- VoiceBench Human (60 clips): take-turn rate `0.0%` to `100.0%`, holistic quality `0.0` to `35.0`.
+- Audio MultiChallenge (24 chats): take-turn rate `0.0%` to `54.2%`, atomic rubric pass `0.0%` to `28.0`.
+- Smart-Turn Human (80 clips): EOT ROC-AUC `50.0` to `74.3`, take-turn rate `0.0%` to `67.5%`, false interruption rate `52.5%`.
+- AMI unseen meetings (30 clips): `100.0%` quiet (`0.0` false actions/hr).
+- Neutral capabilities (no-thinking): MMLU-200 `72.0%` to `75.5%`, GSM8K-100 `98.0%` to `98.0%`, general text probes `93.75%` to `93.75%`.
 
 ## How to reproduce
 
-Inside stock Halo Docker (`halo:hopper-1.3.0`, 1× H100/H200, zero API tokens needed for deterministic suites):
+Inside stock Halo Docker (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`, 1 H100/H200, no API tokens required for deterministic suites):
 
 ```bash
 python competition/audio_sft/eval_holistic_local.py --tag base_gemma4 --out /tmp/eval_base.json
-python competition/audio_sft/eval_holistic_local.py --tag v17_sft --adapter esceptico/gemma-4-12b-halo-interaction-v17 --out /tmp/eval_v17.json
+python competition/audio_sft/eval_holistic_local.py --tag v17_sft --adapter esceptico/gemma-4-12b-voice-interaction --out /tmp/eval_v17.json
+python competition/audio_sft/eval_neutral_capabilities.py --tag v17_sft --adapter esceptico/gemma-4-12b-voice-interaction --out /tmp/neutral_v17.json
 ```
 
-Training: `examples/sft/gemma4/gemma4-12b-audio-stream-v17-warmup.yaml` followed by `examples/sft/gemma4/gemma4-12b-audio-stream-v17-sft.yaml`.
+Training (downloads `esceptico/voice-interaction-audio` automatically):
+
+```bash
+python scripts/training/sft.py examples/sft/gemma4/gemma4-12b-audio-stream-v17-warmup.yaml --seed=42
+python scripts/training/sft.py examples/sft/gemma4/gemma4-12b-audio-stream-v17-sft.yaml --seed=42
+```
 
 ## What it builds on
 
-`google/gemma-4-12B-it`, `SLURP` (CC-BY-NC-4.0), `MINDS-14`, `HeySQuAD_human`, `Smart-Turn v3.2`, `AMI`, `AsyncVoiceBench`, `Audio MultiChallenge`, `VoiceBench`, `Silero VAD 6.3`, and `gpt-6.3-astra` / `gpt-6.2-sol`.
+`google/gemma-4-12B-it`, `SLURP` (CC-BY-NC-4.0), `MINDS-14`, `HeySQuAD_human`, `Smart-Turn v3.2`, `AMI`, `AsyncVoiceBench`, `Audio MultiChallenge`, `VoiceBench`, `cais/mmlu`, `openai/gsm8k`, `Silero VAD 6.3`, and `gpt-6.3-astra` / `gpt-6.2-sol`.
 
 ## Limits
 
-Mid-sentence false interruption rate on `v17` ep2 is `52.5%` (`37.5%` on ep1); quiet far-field speech below training RMS can reduce trigger confidence; Gemma-4's 200 ms encoder occasionally mishears rare accented proper nouns. `SLURP` is CC-BY-NC-4.0.
+Mid-sentence false interruption rate on Smart-Turn pauses is `52.5%`; mic volume affects far-field triggering; no explicit time awareness (timers) or image/video inputs; LLM-labelled data and limited dataset diversity. `SLURP` is CC-BY-NC-4.0.
 
 ## Acknowledgment
 

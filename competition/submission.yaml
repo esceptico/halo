@@ -6,12 +6,12 @@ partner_tracks:
   - "modal"
   - "openrouter"
 
-title: "Continuous 200ms full-duplex voice interaction on Gemma-4 12B with non-blocking delegation"
-description: "Post-trains google/gemma-4-12B-it with Halo into a continuous 200ms audio-stream interaction model using strictly three native actions: wait (<unused0>), say (<unused1>), and non-blocking call:delegate{query}. Fixes the batch_size=1 wait-weight loss cancellation bug in halo/data/audio_stream.py, adds boundary decision weighting, grace-tick masking, and multi-turn history conditioning, and trains on 1,355 clips (72.8% real-human positives, 100% natively audio-verified by gpt-6.3-astra)."
+title: "Gemma-4 12B voice-to-text interaction model with 200ms streaming and async delegation"
+description: "Post-trains google/gemma-4-12B-it with Halo into a continuous 200ms voice-to-text interaction model using three native actions: wait (<unused0>), say (<unused1>), and non-blocking call:delegate{query}. Adds a streaming audio collator with multi-turn history prefixing, decision-token weighting, boundary grace masking, and a batch_size=1 wait-weight loss denominator fix in halo/data/audio_stream.py, and trains on 1,355 audio clips (72.8% real-human positives, 100% natively audio-verified by gpt-6.3-astra) plus 144 general text anchors."
 base_commit: "70cd62be9e925056afac9b8fa005bb72573079f8"
 
 run:
-  command: "python competition/audio_sft/eval_holistic_local.py --tag v17_sft --adapter esceptico/gemma-4-12b-halo-interaction-v17 --out /tmp/eval_v17.json"
+  command: "python competition/audio_sft/eval_holistic_local.py --tag v17_sft --adapter esceptico/gemma-4-12b-voice-interaction --out /tmp/eval_v17.json"
   config: "examples/sft/gemma4/gemma4-12b-audio-stream-v17-sft.yaml"
   gpus: 1
   hardware: "H100"
@@ -24,7 +24,7 @@ result:
   value: 100.0
   repeats: 1
   seed: 42
-  conditions: "Single-GPU bf16 greedy 200ms incremental KV-cache streaming rollout on google/gemma-4-12B-it (rev 43c9d014b231474fa7212dbb48a762566c2b255d), zero-regex evaluation across 6 held-out real-human benchmarks (AsyncVoiceBench 24 eps, Audio MultiChallenge 24 convs, VoiceBench human-only 60 clips, Smart-Turn v3.2 test 80 clips, AMI test 30 clips, 16 general text probes); LLM-as-Judge via gpt-6.2-sol."
+  conditions: "Single-GPU bf16 greedy 200ms incremental KV-cache streaming rollout on google/gemma-4-12B-it (rev 43c9d014b231474fa7212dbb48a762566c2b255d), evaluated across 6 held-out real-human benchmarks (AsyncVoiceBench 24 eps, Audio MultiChallenge 24 chats, VoiceBench human-only 60 clips, Smart-Turn v3.2 test 80 clips, AMI test 30 clips, 16 general text probes) plus neutral non-thinking MMLU-200 and GSM8K-100; LLM-as-Judge via gpt-6.2-sol."
   points:
     - {label: "AsyncVoiceBench tool start recall (%)", baseline: 0.0, value: 100.0}
     - {label: "AsyncVoiceBench cancel recall (%)", baseline: 0.0, value: 33.3}
@@ -40,6 +40,8 @@ result:
     - {label: "Smart-Turn human false interruption rate TOR (%)", baseline: 0.0, value: 52.5}
     - {label: "AMI unseen meetings zero-false-trigger rate (%)", baseline: 100.0, value: 100.0}
     - {label: "AMI unseen meetings false actions per hour", baseline: 0.0, value: 0.0}
+    - {label: "Neutral MMLU 200 stratified test no-thinking (%)", baseline: 72.0, value: 75.5}
+    - {label: "Neutral GSM8K 100 test 1024-tok no-thinking (%)", baseline: 98.0, value: 98.0}
     - {label: "General non-streaming text pass rate (%)", baseline: 93.75, value: 93.75}
 
 optimization:
@@ -50,21 +52,21 @@ optimization:
   post: ""
 
 finetune:
-  checkpoint: "https://huggingface.co/esceptico/gemma-4-12b-halo-interaction-v17"
+  checkpoint: "https://huggingface.co/esceptico/gemma-4-12b-voice-interaction"
   recipe: "examples/sft/gemma4/gemma4-12b-audio-stream-v17-sft.yaml"
   command: "python scripts/training/sft.py examples/sft/gemma4/gemma4-12b-audio-stream-v17-warmup.yaml --seed=42 && python scripts/training/sft.py examples/sft/gemma4/gemma4-12b-audio-stream-v17-sft.yaml --seed=42"
-  dataset: "https://huggingface.co/datasets/esceptico/halo-interaction-audio-v17"
+  dataset: "https://huggingface.co/datasets/esceptico/voice-interaction-audio"
   dataset_code: "competition/audio_sft/build_dataset_v17_human.py"
   generated_with:
     - "OpenAI: gpt-6.3-astra"
     - "OpenAI: gpt-6.2-sol"
-  eval_command: "python competition/audio_sft/eval_holistic_local.py --tag eval_run --adapter esceptico/gemma-4-12b-halo-interaction-v17 --out /tmp/eval_run.json"
-  eval_data: "Public HuggingFace benchmarks (100% disjoint from train): HengtaoWu/AsyncVoiceBench, ScaleAI/audiomc, hlt-lab/voicebench (commoneval, sd-qa/aus, wildvoice), pipecat-ai/smart-turn-data-v3.2-test (eng, synthetic=False), edinburghcstr/ami (ihm test)"
+  eval_command: "python competition/audio_sft/eval_holistic_local.py --tag eval_run --adapter esceptico/gemma-4-12b-voice-interaction --out /tmp/eval_run.json"
+  eval_data: "Public HuggingFace benchmarks (100% disjoint from train): HengtaoWu/AsyncVoiceBench, ScaleAI/audiomc, hlt-lab/voicebench (commoneval, sd-qa/aus, wildvoice), pipecat-ai/smart-turn-data-v3.2-test (eng, synthetic=False), edinburghcstr/ami (ihm test), cais/mmlu (test), openai/gsm8k (test)"
   post: ""
 
 partner:
-  used: "Modal ran all H100/H200 training iterations, holistic real-human evaluations, CPU dataset builds, and the live WebSocket voice demo. OpenRouter powered the live demo's background delegate worker (Exa web search + LLM synthesis)."
-  url: "https://ganiev-tmr--halo-audio-voice-demo-voicestreamserver-web.modal.run"
+  used: "Modal ran H100 and H200 training runs across iterations v1 to v17 (over 25 GPU hours), CPU dataset builds, held-out evaluations, and the live WebSocket microphone server. OpenRouter served the background delegate worker (openai/gpt-5.4-mini with Exa search) during live microphone sessions."
+  url: "https://huggingface.co/spaces/esceptico/gemma-4-voice-interaction"
   video: ""
 
 final_review: false
@@ -80,20 +82,21 @@ builds_on:
   - "https://huggingface.co/datasets/HengtaoWu/AsyncVoiceBench"
   - "https://huggingface.co/datasets/ScaleAI/audiomc"
   - "https://huggingface.co/datasets/hlt-lab/voicebench"
+  - "https://huggingface.co/datasets/cais/mmlu"
+  - "https://huggingface.co/datasets/openai/gsm8k"
   - "https://pypi.org/project/silero-vad/6.3/"
   - "https://developers.openai.com/api/docs/models/gpt-6.3-astra"
-writeup: ""
+writeup: "https://huggingface.co/spaces/esceptico/gemma-4-voice-interaction"
 artifacts:
   - "competition/audio_sft/results/holistic_base_gemma4.json"
-  - "competition/audio_sft/results/holistic_v14_sft_v2.json"
-  - "competition/audio_sft/results/holistic_v17_sft_ep1_v2.json"
   - "competition/audio_sft/results/holistic_v17_sft_v2.json"
-  - "competition/audio_sft/results/holistic_v18_sft.json"
+  - "competition/audio_sft/results/holistic_v17_grpo_s80.json"
+  - "competition/audio_sft/results/neutral_capabilities_proper.json"
 agents:
   - {name: "Antigravity", model: "Gemini"}
   - {name: "Claude Code", model: "Claude"}
   - {name: "Codex", model: "GPT-6.3-Astra"}
-notes: "Draft before final_review: pending HuggingFace model/dataset/Space publication, X post URL, and final push to public fork."
-limitations: "Mid-sentence false interruption rate on Smart-Turn pauses is 52.5% on v17 ep2 (37.5% on ep1); quiet far-field speech below training RMS floor can lower trigger confidence; Gemma-4's 200ms audio encoder occasionally mishears rare accented proper nouns. SLURP training subset is CC-BY-NC-4.0."
+notes: "Draft before final_review: pending X post URL (finetune.post), optional trajectories, and final_review confirmation."
+limitations: "Mid-sentence false interruption rate on Smart-Turn pauses is 52.5%; quiet far-field speech below training volume lowers trigger reliability; no explicit time awareness (timers) or image/video input; LLM-labelled data and limited dataset diversity. SLURP training subset is CC-BY-NC-4.0."
 extra:
   model: "google/gemma-4-12B-it"
