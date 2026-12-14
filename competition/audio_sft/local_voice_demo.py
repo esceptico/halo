@@ -216,7 +216,7 @@ class LiveStreamSession:
                     "t_s": round((t_idx + 1) * 0.2, 2),
                     "kind": parsed.kind,
                     "text": parsed.text,
-                    "query": parsed.tool_args.get("query") if parsed.kind == "tool" else None,
+                    "query": dict(parsed.tool_args).get("query") if parsed.kind == "tool" else None,
                 }
             )
         return actions
