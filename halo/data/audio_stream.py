@@ -472,7 +472,8 @@ def load_audio_stream_records(dataset: str | Sequence[str]) -> list[dict[str, An
         path = _resolve_manifest_path(raw_path)
         if not path.is_file():
             raise FileNotFoundError(f"Audio stream manifest not found: {path}")
-        base_dir = path.resolve().parent
+        # Use path.parent (not path.resolve().parent) so HF Hub snapshot symlinks stay in snapshots/<rev>/ rather than blobs/.
+        base_dir = path.parent.resolve()
         for line in path.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 records.append(_resolve_record_audio_paths(json.loads(line), base_dir))
