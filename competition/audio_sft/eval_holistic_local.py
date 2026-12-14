@@ -26,6 +26,7 @@ import json
 import math
 import os
 import statistics
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -33,6 +34,10 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 MODEL_ID = "google/gemma-4-12B-it"
 GEMMA4_REVISION = "43c9d014b231474fa7212dbb48a762566c2b255d"

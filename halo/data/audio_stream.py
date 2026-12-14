@@ -419,6 +419,49 @@ SINGLE_TOOL_DECLARATIONS = (
 )
 
 
+def _resolve_manifest_path(raw_path: str) -> Path:
+    """Resolve a local JSONL path or ``hf://<repo_id>/<relative_path>`` dataset URI."""
+    if raw_path.startswith("hf://"):
+        spec = raw_path[len("hf://") :].strip("/")
+        parts = spec.split("/")
+        if len(parts) < 3:
+            raise ValueError(f"Expected hf://<owner>/<repo>/<file>, got {raw_path!r}")
+        repo_id = "/".join(parts[:2])
+        rel_file = "/".join(parts[2:])
+        from huggingface_hub import snapshot_download  # noqa: PLC0415
+
+        snap_dir = Path(snapshot_download(repo_id=repo_id, repo_type="dataset"))
+        return snap_dir / rel_file
+    return Path(raw_path)
+
+
+def _resolve_record_audio_paths(record: dict[str, Any], base_dir: Path) -> dict[str, Any]:
+    """Resolve relative ``wav_path`` and ``tick_paths`` entries against the manifest directory."""
+    wav_path = record.get("wav_path")
+    if isinstance(wav_path, str) and wav_path:
+        p = Path(wav_path)
+        if not p.is_absolute() and not p.exists():
+            candidate = base_dir / p
+            if candidate.exists():
+                record = dict(record)
+                record["wav_path"] = str(candidate)
+    tick_paths = record.get("tick_paths")
+    if isinstance(tick_paths, list) and tick_paths:
+        resolved_ticks: list[str] = []
+        changed = False
+        for tp in tick_paths:
+            p = Path(str(tp))
+            if not p.is_absolute() and not p.exists() and (base_dir / p).exists():
+                resolved_ticks.append(str(base_dir / p))
+                changed = True
+            else:
+                resolved_ticks.append(str(tp))
+        if changed:
+            record = dict(record)
+            record["tick_paths"] = resolved_ticks
+    return record
+
+
 def load_audio_stream_records(dataset: str | Sequence[str]) -> list[dict[str, Any]]:
     """Read one or more JSONL manifests into raw audio-stream and text-replay records."""
     paths = [dataset] if isinstance(dataset, str) else list(dataset)
@@ -426,12 +469,13 @@ def load_audio_stream_records(dataset: str | Sequence[str]) -> list[dict[str, An
         raise ValueError("audio_stream_mode requires at least one JSONL dataset path.")
     records: list[dict[str, Any]] = []
     for raw_path in paths:
-        path = Path(raw_path)
+        path = _resolve_manifest_path(raw_path)
         if not path.is_file():
             raise FileNotFoundError(f"Audio stream manifest not found: {path}")
+        base_dir = path.resolve().parent
         for line in path.read_text(encoding="utf-8").splitlines():
             if line.strip():
-                records.append(json.loads(line))
+                records.append(_resolve_record_audio_paths(json.loads(line), base_dir))
     if not records:
         raise ValueError(f"Audio stream manifest is empty: {paths}")
     return records

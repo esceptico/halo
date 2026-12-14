@@ -9,8 +9,8 @@ moe_balancing: none
 
 # --- Dataset ---
 dataset:
-- /mnt/data/halo_audio_v17_human/train_sft.jsonl
-- /mnt/data/halo_audio_v17_human/plain_general_anchors.jsonl
+- hf://esceptico/halo-interaction-audio-v17/train_sft.jsonl
+- hf://esceptico/halo-interaction-audio-v17/plain_general_anchors.jsonl
 audio_stream_mode: true
 audio_stream_wait_weight: 0.10
 audio_stream_action_weight: 1.0
@@ -54,7 +54,7 @@ save_strategy: steps
 save_steps: 100
 save_total_limit: 1
 save_only_model: true
-output_dir: /mnt/data/halo_audio_v17_human/checkpoints/gemma4-12b-audio-v17-warmup
+output_dir: /tmp/halo_audio_v17/checkpoints/gemma4-12b-audio-v17-warmup
 logging_steps: 10
 logging_first_step: true
 report_to: none

@@ -1,0 +1,320 @@
+{
+  "datasets": {
+    "mmlu": "cais/mmlu (all, test, 200 stratified, gen max_new_tokens=32)",
+    "gsm8k": "openai/gsm8k (main, test, 100, gen max_new_tokens=1024)"
+  },
+  "models": {
+    "base_gemma4": {
+      "mmlu": {
+        "n": 200,
+        "correct": 144,
+        "accuracy": 0.72,
+        "stream_leaks": 0,
+        "truncated": 4,
+        "unparsed": 5,
+        "avg_tokens": 2.6,
+        "samples": [
+          {
+            "gold": "B",
+            "pred": "B",
+            "ok": true,
+            "n_tok": 2,
+            "raw": "B<turn|>"
+          },
+          {
+            "gold": "D",
+            "pred": "C",
+            "ok": false,
+            "n_tok": 2,
+            "raw": "C<turn|>"
+          },
+          {
+            "gold": "C",
+            "pred": "C",
+            "ok": true,
+            "n_tok": 2,
+            "raw": "C<turn|>"
+          },
+          {
+            "gold": "C",
+            "pred": "C",
+            "ok": true,
+            "n_tok": 2,
+            "raw": "C<turn|>"
+          },
+          {
+            "gold": "D",
+            "pred": "D",
+            "ok": true,
+            "n_tok": 2,
+            "raw": "D<turn|>"
+          }
+        ]
+      },
+      "gsm8k": {
+        "n": 100,
+        "correct": 98,
+        "accuracy": 0.98,
+        "stream_leaks": 0,
+        "truncated": 1,
+        "avg_tokens": 302.9,
+        "samples": [
+          {
+            "q": "Janet’s ducks lay 16 eggs per day. She eats three for breakfast every morning an",
+            "gold": "18",
+            "pred": "18",
+            "ok": true,
+            "n_tok": 227,
+            "trunc": false,
+            "tail": "g egg for $2.\n    - Total money = $9 \\text{ eggs} \\times \\$2/\\text{egg} = \\$18$.\n\nJanet makes $18 every day at the farmers' market.\n\n#### 18"
+          },
+          {
+            "q": "A robe takes 2 bolts of blue fiber and half that much white fiber.  How many bol",
+            "gold": "3",
+            "pred": "3",
+            "ok": true,
+            "n_tok": 153,
+            "trunc": false,
+            "tail": "number of bolts:**\n    Add the amount of blue fiber and white fiber together.\n    Total = 2 bolts (blue) + 1 bolt (white) = 3 bolts.\n\n#### 3"
+          },
+          {
+            "q": "Josh decides to try flipping a house.  He buys a house for $80,000 and then puts",
+            "gold": "70000",
+            "pred": "70000",
+            "ok": true,
+            "n_tok": 315,
+            "trunc": false,
+            "tail": "e of the house minus the total investment.\nProfit = Final Value - Total Investment\nProfit = $200,000 - $130,000\nProfit = $70,000\n\n#### 70000"
+          },
+          {
+            "q": "James decides to run 3 sprints 3 times a week.  He runs 60 meters each sprint.  ",
+            "gold": "540",
+            "pred": "540",
+            "ok": true,
+            "n_tok": 248,
+            "trunc": false,
+            "tail": "= 9 \\text{ sprints per week}$\n2.  **Total distance:**\n    $9 \\text{ sprints} \\times 60 \\text{ meters/sprint} = 540 \\text{ meters}$\n\n#### 540"
+          },
+          {
+            "q": "Every day, Wendi feeds each of her chickens three cups of mixed chicken feed, co",
+            "gold": "20",
+            "pred": "20",
+            "ok": true,
+            "n_tok": 260,
+            "trunc": false,
+            "tail": "feed - Feed given so far\n    Final meal = $60 - 40 = 20$ cups.\n\nWendi needs to give her chickens 20 cups of feed in the final meal.\n\n#### 20"
+          }
+        ]
+      },
+      "elapsed_s": 192.7
+    },
+    "v17_sft": {
+      "mmlu": {
+        "n": 200,
+        "correct": 151,
+        "accuracy": 0.755,
+        "stream_leaks": 0,
+        "truncated": 0,
+        "unparsed": 0,
+        "avg_tokens": 2.0,
+        "samples": [
+          {
+            "gold": "B",
+            "pred": "B",
+            "ok": true,
+            "n_tok": 2,
+            "raw": "B<turn|>"
+          },
+          {
+            "gold": "D",
+            "pred": "C",
+            "ok": false,
+            "n_tok": 2,
+            "raw": "C<turn|>"
+          },
+          {
+            "gold": "C",
+            "pred": "C",
+            "ok": true,
+            "n_tok": 2,
+            "raw": "C<turn|>"
+          },
+          {
+            "gold": "C",
+            "pred": "C",
+            "ok": true,
+            "n_tok": 2,
+            "raw": "C<turn|>"
+          },
+          {
+            "gold": "D",
+            "pred": "D",
+            "ok": true,
+            "n_tok": 2,
+            "raw": "D<turn|>"
+          }
+        ]
+      },
+      "gsm8k": {
+        "n": 100,
+        "correct": 98,
+        "accuracy": 0.98,
+        "stream_leaks": 0,
+        "truncated": 1,
+        "avg_tokens": 113.2,
+        "samples": [
+          {
+            "q": "Janet’s ducks lay 16 eggs per day. She eats three for breakfast every morning an",
+            "gold": "18",
+            "pred": "18",
+            "ok": true,
+            "n_tok": 69,
+            "trunc": false,
+            "tail": "akfast, leaving 13 eggs.\nShe uses 4 eggs for muffins, leaving 9 eggs.\nShe sells the remaining 9 eggs at $2 each.\n9 * 2 = 18 dollars.\n#### 18"
+          },
+          {
+            "q": "A robe takes 2 bolts of blue fiber and half that much white fiber.  How many bol",
+            "gold": "3",
+            "pred": "3",
+            "ok": true,
+            "n_tok": 40,
+            "trunc": false,
+            "tail": "Blue fiber: 2 bolts.\nWhite fiber: half of 2, which is 1 bolt.\nTotal bolts: 2 + 1 = 3.\n#### 3"
+          },
+          {
+            "q": "Josh decides to try flipping a house.  He buys a house for $80,000 and then puts",
+            "gold": "70000",
+            "pred": "70000",
+            "ok": true,
+            "n_tok": 149,
+            "trunc": false,
+            "tail": " $80,000 = $120,000.\nThe new value of the house is $80,000 + $120,000 = $200,000.\nJosh's profit is $200,000 - $130,000 = $70,000.\n#### 70000"
+          },
+          {
+            "q": "James decides to run 3 sprints 3 times a week.  He runs 60 meters each sprint.  ",
+            "gold": "540",
+            "pred": "540",
+            "ok": true,
+            "n_tok": 47,
+            "trunc": false,
+            "tail": "James runs 3 sprints 3 times a week, which is 9 sprints total. Each sprint is 60 meters, so 9 * 60 = 540 meters.\n#### 540"
+          },
+          {
+            "q": "Every day, Wendi feeds each of her chickens three cups of mixed chicken feed, co",
+            "gold": "20",
+            "pred": "20",
+            "ok": true,
+            "n_tok": 91,
+            "trunc": false,
+            "tail": "eady given in the morning and afternoon from the total daily amount:\n60 total cups - 15 morning cups - 25 afternoon cups = 20 cups.\n\n#### 20"
+          }
+        ]
+      },
+      "elapsed_s": 99.6
+    },
+    "v17_grpo_s80": {
+      "mmlu": {
+        "n": 200,
+        "correct": 151,
+        "accuracy": 0.755,
+        "stream_leaks": 0,
+        "truncated": 0,
+        "unparsed": 0,
+        "avg_tokens": 2.0,
+        "samples": [
+          {
+            "gold": "B",
+            "pred": "B",
+            "ok": true,
+            "n_tok": 2,
+            "raw": "B<turn|>"
+          },
+          {
+            "gold": "D",
+            "pred": "C",
+            "ok": false,
+            "n_tok": 2,
+            "raw": "C<turn|>"
+          },
+          {
+            "gold": "C",
+            "pred": "C",
+            "ok": true,
+            "n_tok": 2,
+            "raw": "C<turn|>"
+          },
+          {
+            "gold": "C",
+            "pred": "C",
+            "ok": true,
+            "n_tok": 2,
+            "raw": "C<turn|>"
+          },
+          {
+            "gold": "D",
+            "pred": "D",
+            "ok": true,
+            "n_tok": 2,
+            "raw": "D<turn|>"
+          }
+        ]
+      },
+      "gsm8k": {
+        "n": 100,
+        "correct": 97,
+        "accuracy": 0.97,
+        "stream_leaks": 0,
+        "truncated": 1,
+        "avg_tokens": 112.8,
+        "samples": [
+          {
+            "q": "Janet’s ducks lay 16 eggs per day. She eats three for breakfast every morning an",
+            "gold": "18",
+            "pred": "18",
+            "ok": true,
+            "n_tok": 69,
+            "trunc": false,
+            "tail": "akfast, leaving 13 eggs.\nShe uses 4 eggs for muffins, leaving 9 eggs.\nShe sells the remaining 9 eggs at $2 each.\n9 * 2 = 18 dollars.\n#### 18"
+          },
+          {
+            "q": "A robe takes 2 bolts of blue fiber and half that much white fiber.  How many bol",
+            "gold": "3",
+            "pred": "3",
+            "ok": true,
+            "n_tok": 40,
+            "trunc": false,
+            "tail": "Blue fiber: 2 bolts.\nWhite fiber: half of 2, which is 1 bolt.\nTotal bolts: 2 + 1 = 3.\n#### 3"
+          },
+          {
+            "q": "Josh decides to try flipping a house.  He buys a house for $80,000 and then puts",
+            "gold": "70000",
+            "pred": "70000",
+            "ok": true,
+            "n_tok": 157,
+            "trunc": false,
+            "tail": "use is $80,000 + $120,000 = $200,000.\nJosh's profit is the final value minus his total investment: $200,000 - $130,000 = $70,000.\n#### 70000"
+          },
+          {
+            "q": "James decides to run 3 sprints 3 times a week.  He runs 60 meters each sprint.  ",
+            "gold": "540",
+            "pred": "540",
+            "ok": true,
+            "n_tok": 47,
+            "trunc": false,
+            "tail": "James runs 3 sprints 3 times a week, which is 9 sprints total. Each sprint is 60 meters, so 9 * 60 = 540 meters.\n#### 540"
+          },
+          {
+            "q": "Every day, Wendi feeds each of her chickens three cups of mixed chicken feed, co",
+            "gold": "20",
+            "pred": "20",
+            "ok": true,
+            "n_tok": 91,
+            "trunc": false,
+            "tail": "eady given in the morning and afternoon from the total daily amount:\n60 total cups - 15 morning cups - 25 afternoon cups = 20 cups.\n\n#### 20"
+          }
+        ]
+      },
+      "elapsed_s": 101.6
+    }
+  }
+}
