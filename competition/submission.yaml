@@ -62,14 +62,14 @@ finetune:
     - "OpenAI: gpt-6.2-sol"
   eval_command: "python competition/audio_sft/eval_holistic_local.py --tag eval_run --adapter esceptico/gemma-4-12b-voice-interaction --out /tmp/eval_run.json"
   eval_data: "Public HuggingFace benchmarks (100% disjoint from train): HengtaoWu/AsyncVoiceBench, ScaleAI/audiomc, hlt-lab/voicebench (commoneval, sd-qa/aus, wildvoice), pipecat-ai/smart-turn-data-v3.2-test (eng, synthetic=False), edinburghcstr/ami (ihm test), cais/mmlu (test), openai/gsm8k (test)"
-  post: ""
+  post: "https://x.com/postimortem/status/2132349076028932544"
 
 partner:
   used: "Modal ran H100 and H200 training runs across iterations v1 to v17 (over 25 GPU hours), CPU dataset builds, held-out evaluations, and the live WebSocket microphone server. OpenRouter served the background delegate worker (openai/gpt-5.4-mini with Exa search) during live microphone sessions."
   url: "https://huggingface.co/spaces/esceptico/gemma-4-voice-interaction"
   video: ""
 
-final_review: false
+final_review: true
 trajectories: []
 builds_on:
   - "https://huggingface.co/google/gemma-4-12B-it"
@@ -96,7 +96,7 @@ agents:
   - {name: "Antigravity", model: "Gemini"}
   - {name: "Claude Code", model: "Claude"}
   - {name: "Codex", model: "GPT-6.3-Astra"}
-notes: "Draft before final_review: pending X post URL (finetune.post), optional trajectories, and final_review confirmation."
+notes: "Final submission: public HF model, dataset, static Space writeup, and X post are live; clean-room Halo Docker reproduce checks verified."
 limitations: "Mid-sentence false interruption rate on Smart-Turn pauses is 52.5%; quiet far-field speech below training volume lowers trigger reliability; no explicit time awareness (timers) or image/video input; LLM-labelled data and limited dataset diversity. SLURP training subset is CC-BY-NC-4.0."
 extra:
   model: "google/gemma-4-12B-it"
